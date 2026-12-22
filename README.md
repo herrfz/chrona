@@ -96,3 +96,17 @@ External HEIC and video decoding support is not yet implemented. HEIC images and
 - Year-to-month navigation
 - Paginated asset loading from SQLite
 - Scroll position restoration when closing the media viewer
+
+## Phase 4 features
+
+- Full-resolution image and native video playback viewer
+- Fit-to-window and actual-size modes
+- Mouse-wheel and control-based zoom
+- Pointer-drag panning when zoomed
+- Previous/next navigation and keyboard arrows
+- Escape-to-close and browser full-screen support
+- Metadata information panel
+- Reveal-original-file action through the operating system
+- Adjacent image prefetching
+- Offline cached-preview fallback in the viewer
+- Video duration overlays in the gallery

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Image as ImageIcon,
@@ -17,6 +18,11 @@ import {
   ChevronRight,
   X,
   ScanLine,
+  Info,
+  Maximize,
+  ZoomIn,
+  ZoomOut,
+  FolderOpen,
 } from 'lucide-react'
 import './App.css'
 
@@ -38,6 +44,9 @@ type Asset = {
   file_size: number
   modified_at: number
   capture_date: string | null
+  capture_date_source: string | null
+  width: number | null
+  height: number | null
   duration_ms: number | null
   thumbnail_cache_ref: string | null
   availability: string
@@ -61,6 +70,11 @@ function App() {
   const galleryScrollTop = useRef(0)
   const [galleryWidth, setGalleryWidth] = useState(1000)
   const [selectedYear, setSelectedYear] = useState<string | null>(null)
+  const [zoom, setZoom] = useState(1)
+  const [zoomMode, setZoomMode] = useState<'fit' | 'actual'>('fit')
+  const [metadataOpen, setMetadataOpen] = useState(false)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
 
   const refresh = async () => {
     const [nextSources, nextAssets, total] = await Promise.all([
@@ -248,16 +262,24 @@ function App() {
     if (!selected) return
     const index = assets.findIndex((asset) => asset.id === selected.id)
     const next = assets[index + direction]
-    if (next) setSelected(next)
+    if (next) {
+      setSelected(next)
+      setZoom(1)
+      setPan({ x: 0, y: 0 })
+    }
   }
 
   const openMedia = (asset: Asset) => {
     if (galleryRef.current) galleryScrollTop.current = galleryRef.current.scrollTop
     setSelected(asset)
+    setZoom(1)
+    setZoomMode('fit')
+    setPan({ x: 0, y: 0 })
   }
 
   const closeMedia = () => {
     setSelected(null)
+    setMetadataOpen(false)
     window.requestAnimationFrame(() => {
       if (galleryRef.current) galleryRef.current.scrollTop = galleryScrollTop.current
     })
@@ -273,6 +295,47 @@ function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [selected, assets])
+
+  useEffect(() => {
+    if (!selected) return
+    const index = assets.findIndex((asset) => asset.id === selected.id)
+    ;[-1, 1].forEach((direction) => {
+      const asset = assets[index + direction]
+      if (asset?.media_type === 'image') {
+        const image = new Image()
+        image.src = mediaUrl(asset)
+      }
+    })
+  }, [selected, assets, sourcesById])
+
+  const revealOriginal = async () => {
+    if (!selected) return
+    const source = sourcesById[selected.source_id]
+    if (!source) return
+    await revealItemInDir(`${source.root_path}/${selected.relative_path}`)
+  }
+
+  const toggleFullscreen = async () => {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+    } else {
+      await document.documentElement.requestFullscreen()
+    }
+  }
+
+  const formatFileSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  const formatDuration = (duration: number | null) => {
+    if (!duration) return null
+    const totalSeconds = Math.round(duration / 1000)
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return `${minutes}:${seconds.toString().padStart(2, '0')}`
+  }
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -422,7 +485,10 @@ function App() {
                                 >
                                   <img src={thumbnailUrl(asset)} alt={asset.file_name} loading="lazy" />
                                   {asset.media_type === 'video' && (
-                                    <span className="video-badge"><Video size={12} /> Video</span>
+                                    <span className="video-badge">
+                                      <Video size={12} />
+                                      {formatDuration(asset.duration_ms) || 'Video'}
+                                    </span>
                                   )}
                                 </button>
                               ))}
@@ -475,16 +541,115 @@ function App() {
               <strong>{selected.file_name}</strong>
               <span>{dateLabel(selected)}</span>
             </div>
+            <div className="viewer-controls">
+              {selected.media_type === 'image' && (
+                <>
+                  <button
+                    className="icon-button"
+                    title="Zoom out"
+                    onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}
+                  >
+                    <ZoomOut size={17} />
+                  </button>
+                  <button
+                    className="icon-button"
+                    title={zoomMode === 'fit' ? 'Actual size' : 'Fit to window'}
+                    onClick={() => {
+                      if (zoomMode === 'fit') {
+                        setZoomMode('actual')
+                        setZoom(1)
+                      } else {
+                        setZoomMode('fit')
+                        setZoom(1)
+                      }
+                      setPan({ x: 0, y: 0 })
+                    }}
+                  >
+                    <ZoomIn size={17} />
+                  </button>
+                  <button
+                    className="icon-button"
+                    title="Zoom in"
+                    onClick={() => setZoom((value) => Math.min(6, value + 0.25))}
+                  >
+                    <ZoomIn size={17} />
+                  </button>
+                </>
+              )}
+              <button className="icon-button" title="Reveal in Finder or Explorer" onClick={() => void revealOriginal()}>
+                <FolderOpen size={17} />
+              </button>
+              <button className="icon-button" title="Metadata" onClick={() => setMetadataOpen((value) => !value)}>
+                <Info size={17} />
+              </button>
+              <button className="icon-button" title="Full screen" onClick={() => void toggleFullscreen()}>
+                <Maximize size={17} />
+              </button>
+            </div>
           </div>
           <button className="viewer-arrow left" onClick={() => navigateMedia(-1)}><ChevronLeft size={26} /></button>
           <div className="viewer-media">
             {selected.media_type === 'video' ? (
               <video src={mediaUrl(selected)} controls autoPlay muted />
             ) : (
-              <img src={mediaUrl(selected)} alt={selected.file_name} />
+              <div
+                className={`viewer-image-stage ${zoomMode} ${zoom > 1 ? 'can-pan' : ''}`}
+                onWheel={(event) => {
+                  event.preventDefault()
+                  setZoom((value) => Math.min(6, Math.max(0.5, value + (event.deltaY < 0 ? 0.25 : -0.25))))
+                }}
+                onPointerDown={(event) => {
+                  if (zoom <= 1) return
+                  setDragStart({ x: event.clientX - pan.x, y: event.clientY - pan.y })
+                  event.currentTarget.setPointerCapture(event.pointerId)
+                }}
+                onPointerMove={(event) => {
+                  if (!dragStart) return
+                  setPan({ x: event.clientX - dragStart.x, y: event.clientY - dragStart.y })
+                }}
+                onPointerUp={() => setDragStart(null)}
+                onPointerCancel={() => setDragStart(null)}
+              >
+                {sourcesById[selected.source_id]?.availability === 'offline' ? (
+                  <div className="offline-preview">
+                    <img
+                      src={thumbnailUrl(selected)}
+                      alt={selected.file_name}
+                      style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                    />
+                    <span>Source offline · showing cached preview</span>
+                  </div>
+                ) : (
+                  <img
+                    src={mediaUrl(selected)}
+                    alt={selected.file_name}
+                    style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                  />
+                )}
+              </div>
             )}
           </div>
           <button className="viewer-arrow right" onClick={() => navigateMedia(1)}><ChevronRight size={26} /></button>
+          {metadataOpen && (
+            <aside className="metadata-panel">
+              <div className="metadata-heading">
+                <h2>Info</h2>
+                <button className="icon-button" onClick={() => setMetadataOpen(false)}><X size={15} /></button>
+              </div>
+              <dl>
+                <dt>File</dt><dd>{selected.file_name}</dd>
+                <dt>Type</dt><dd>{selected.extension.toUpperCase()}</dd>
+                <dt>Size</dt><dd>{formatFileSize(selected.file_size)}</dd>
+                <dt>Dimensions</dt><dd>{selected.width && selected.height ? `${selected.width} × ${selected.height}` : 'Unknown'}</dd>
+                <dt>Capture date</dt><dd>{selected.capture_date || 'Unknown'}</dd>
+                <dt>Date source</dt><dd>{selected.capture_date_source || 'Unknown'}</dd>
+                {selected.duration_ms && (
+                  <><dt>Duration</dt><dd>{formatDuration(selected.duration_ms)}</dd></>
+                )}
+                <dt>Availability</dt><dd>{sourcesById[selected.source_id]?.availability || selected.availability}</dd>
+              </dl>
+            </aside>
+          )}
         </div>
       )}
     </div>
