@@ -1,10 +1,11 @@
 use crate::database::Database;
-use crate::domain::ScanProgress;
+use crate::domain::{ScanOutcome, ScanProgress};
 use crate::media::is_appledouble_sidecar;
 use crate::media::thumbnail;
 use chrono::{DateTime, Local};
 use exif::{In, Reader, Tag};
 use regex::Regex;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -88,7 +89,7 @@ pub fn scan(
     cache_dir: &Path,
     canceled: Arc<AtomicBool>,
     mut on_progress: impl FnMut(ScanProgress),
-) -> Result<usize, String> {
+) -> Result<ScanOutcome, String> {
     if !root.is_dir() {
         return Err(format!("Source folder is unavailable: {}", root.display()));
     }
@@ -97,15 +98,32 @@ pub fn scan(
         .remove_appledouble_assets(source_id)
         .map_err(|error| error.to_string())?;
 
-    let entries: Vec<_> = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| !entry.path().is_dir())
-        .filter(|entry| !is_appledouble_sidecar(entry.path()))
-        .collect();
+    let mut entries = Vec::new();
+    let mut scan_complete = true;
+    let mut inaccessible_entries = 0;
+    for result in WalkDir::new(root).follow_links(false) {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(_) => {
+                scan_complete = false;
+                inaccessible_entries += 1;
+                continue;
+            }
+        };
+        if entry.file_type().is_file()
+            && !is_appledouble_sidecar(entry.path())
+            && entry
+                .path()
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|extension| media_type(extension).is_some())
+        {
+            entries.push(entry);
+        }
+    }
     let discovered = entries.len();
     let mut count = 0usize;
+    let mut seen_paths = HashSet::with_capacity(discovered);
     for entry in entries {
         if canceled.load(Ordering::Relaxed) {
             on_progress(ScanProgress {
@@ -114,15 +132,37 @@ pub fn scan(
                 discovered,
                 canceled: true,
             });
-            return Ok(count);
+            return Ok(ScanOutcome {
+                processed: count,
+                complete: false,
+                canceled: true,
+                inaccessible_entries,
+            });
         }
-        let path = match entry.path().canonicalize() {
+        let entry_path = entry.path();
+        let relative = entry_path
+            .strip_prefix(root)
+            .unwrap_or(entry_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let path = match entry_path.canonicalize() {
             Ok(path) => path,
-            Err(_) => continue,
+            Err(_) => {
+                scan_complete = false;
+                inaccessible_entries += 1;
+                database
+                    .set_asset_availability(source_id, &relative, "inaccessible")
+                    .map_err(|error| error.to_string())?;
+                count += 1;
+                on_progress(ScanProgress {
+                    source_id,
+                    processed: count,
+                    discovered,
+                    canceled: false,
+                });
+                continue;
+            }
         };
-        if path.is_dir() {
-            continue;
-        }
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -133,13 +173,38 @@ pub fn scan(
         };
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(_) => {
+                scan_complete = false;
+                inaccessible_entries += 1;
+                database
+                    .set_asset_availability(source_id, &relative, "inaccessible")
+                    .map_err(|error| error.to_string())?;
+                count += 1;
+                on_progress(ScanProgress {
+                    source_id,
+                    processed: count,
+                    discovered,
+                    canceled: false,
+                });
+                continue;
+            }
         };
-        let relative = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        if fs::File::open(&path).is_err() {
+            scan_complete = false;
+            inaccessible_entries += 1;
+            database
+                .set_asset_availability(source_id, &relative, "inaccessible")
+                .map_err(|error| error.to_string())?;
+            count += 1;
+            on_progress(ScanProgress {
+                source_id,
+                processed: count,
+                discovered,
+                canceled: false,
+            });
+            continue;
+        }
+        seen_paths.insert(relative.clone());
         let modified = metadata
             .modified()
             .ok()
@@ -208,11 +273,23 @@ pub fn scan(
                 height,
             )
             .map_err(|error| error.to_string())?;
-        if let Ok(thumbnail_path) = thumbnail::generate(&path, cache_dir, 480) {
-            let cache_ref = thumbnail_path.to_string_lossy().to_string();
-            let _ = database.set_asset_processing(source_id, &relative, duration, Some(&cache_ref));
-        } else if duration.is_some() {
-            let _ = database.set_asset_processing(source_id, &relative, duration, None);
+        let mut cache_ref = None;
+        match thumbnail::generate(&path, cache_dir, 480) {
+            Ok(thumbnail_path) => {
+                cache_ref = Some(thumbnail_path.to_string_lossy().to_string());
+            }
+            Err(thumbnail::ThumbnailError::Corrupt(_)) => database
+                .set_asset_availability(source_id, &relative, "corrupt")
+                .map_err(|error| error.to_string())?,
+            Err(thumbnail::ThumbnailError::Unsupported) => database
+                .set_asset_availability(source_id, &relative, "unsupported")
+                .map_err(|error| error.to_string())?,
+            Err(thumbnail::ThumbnailError::Io(_)) => {}
+        }
+        if cache_ref.is_some() || duration.is_some() {
+            database
+                .set_asset_processing(source_id, &relative, duration, cache_ref.as_deref())
+                .map_err(|error| error.to_string())?;
         }
         count += 1;
         on_progress(ScanProgress {
@@ -222,10 +299,20 @@ pub fn scan(
             canceled: false,
         });
     }
+    if scan_complete {
+        database
+            .mark_assets_missing_except(source_id, &seen_paths.into_iter().collect::<Vec<_>>())
+            .map_err(|error| error.to_string())?;
+    }
     database
         .rebuild_live_pairs()
         .map_err(|error| error.to_string())?;
-    Ok(count)
+    Ok(ScanOutcome {
+        processed: count,
+        complete: scan_complete,
+        canceled: false,
+        inaccessible_entries,
+    })
 }
 
 #[cfg(test)]
@@ -253,7 +340,7 @@ mod tests {
         let db = Database::open(db_path).unwrap();
         let canceled = Arc::new(AtomicBool::new(true));
         let count = scan(1, &root, &db, &root.join("cache"), canceled, |_| {}).unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(count.processed, 0);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -270,7 +357,9 @@ mod tests {
         fs::write(source.join("._IMG_20261222.png"), b"resource-fork").unwrap();
 
         let db = Database::open(root.join("chrona.db")).unwrap();
-        let source_id = db.add_source("Photos", source.to_str().unwrap()).unwrap();
+        let source_id = db
+            .add_source("Photos", source.to_str().unwrap(), None)
+            .unwrap();
         db.upsert_asset(
             source_id,
             "._IMG_20261222.png",
@@ -296,10 +385,74 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(count, 1);
+        assert_eq!(count.processed, 1);
+        assert!(count.complete);
         let assets = db.list_assets(100, 0).unwrap();
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].file_name, "IMG_20261222.png");
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_does_not_mark_assets_missing_after_cancellation() {
+        let root = std::env::temp_dir().join(format!("chrona-cancel-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        image::RgbImage::from_pixel(24, 24, image::Rgb([40, 120, 200]))
+            .save(source.join("new.png"))
+            .unwrap();
+        let db = Database::open(root.join("chrona.db")).unwrap();
+        let source_id = db
+            .add_source("Photos", source.to_str().unwrap(), None)
+            .unwrap();
+        db.upsert_asset(
+            source_id, "old.png", "old.png", "png", "image", 123, 100, None, None, None, None,
+        )
+        .unwrap();
+
+        let outcome = scan(
+            source_id,
+            &source,
+            &db,
+            &root.join("cache"),
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(outcome.canceled);
+        assert!(!outcome.complete);
+        assert_eq!(db.list_assets(100, 0).unwrap()[0].availability, "available");
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_marks_corrupt_media_without_aborting_the_source_scan() {
+        let root = std::env::temp_dir().join(format!("chrona-corrupt-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("broken.png"), b"not a png").unwrap();
+        let db = Database::open(root.join("chrona.db")).unwrap();
+        let source_id = db
+            .add_source("Photos", source.to_str().unwrap(), None)
+            .unwrap();
+
+        let outcome = scan(
+            source_id,
+            &source,
+            &db,
+            &root.join("cache"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(outcome.complete);
+        let assets = db.list_assets(100, 0).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].availability, "corrupt");
         drop(db);
         let _ = fs::remove_dir_all(root);
     }

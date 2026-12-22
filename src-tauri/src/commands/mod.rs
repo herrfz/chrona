@@ -1,9 +1,13 @@
 use crate::database::DatabaseState;
-use crate::domain::{Asset, ImportDestination, ImportPlan, ImportProgress, ImportResult, Source};
+use crate::domain::{
+    Asset, ImportDestination, ImportPlan, ImportProgress, ImportResult, ScanOutcome, Source,
+};
 use crate::importer::{executor, planner};
+use crate::library::availability::{self, SourceAvailability};
 use crate::library::scanner;
 use crate::media::thumbnail;
 use crate::{ImportCancelState, ImportState, ScanState};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -21,11 +25,120 @@ pub fn add_source(
     name: String,
     root_path: String,
 ) -> Result<Source, String> {
+    let root = PathBuf::from(root_path)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if availability::inspect_source(&root, None) != SourceAvailability::Available {
+        return Err(format!(
+            "Source folder is not accessible: {}",
+            root.display()
+        ));
+    }
     let db = state.0.lock().map_err(|_| "Database is locked")?;
-    let id = db.add_source(&name, &root_path).map_err(|error| error.to_string())?;
+    let id = db
+        .add_source(
+            &name,
+            &root.to_string_lossy(),
+            availability::volume_id(&root).as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
     db.source(id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Source was not created".to_string())
+}
+
+#[tauri::command]
+pub fn refresh_source_availability(
+    state: State<'_, DatabaseState>,
+    id: i64,
+) -> Result<Source, String> {
+    let source = {
+        let db = state.0.lock().map_err(|_| "Database is locked")?;
+        db.source(id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Source not found".to_string())?
+    };
+    let root = PathBuf::from(&source.root_path);
+    let inspected = availability::inspect_source(&root, source.volume_id.as_deref());
+    let next_availability =
+        if inspected == SourceAvailability::Available && source.availability == "partial" {
+            "partial"
+        } else {
+            inspected.as_str()
+        };
+    let volume_id = availability::volume_id(&root);
+    let db = state.0.lock().map_err(|_| "Database is locked")?;
+    let current = db
+        .source(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Source not found".to_string())?;
+    if current.root_path != source.root_path || current.volume_id != source.volume_id {
+        return Ok(current);
+    }
+    db.set_source_availability(id, next_availability)
+        .map_err(|error| error.to_string())?;
+    if inspected == SourceAvailability::Available && source.volume_id.is_none() {
+        db.set_source_volume_id(id, volume_id.as_deref())
+            .map_err(|error| error.to_string())?;
+    }
+    db.source(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Source was not found after availability check".to_string())
+}
+
+#[tauri::command]
+pub fn reconnect_source(
+    state: State<'_, DatabaseState>,
+    id: i64,
+    root_path: String,
+) -> Result<Source, String> {
+    let root = PathBuf::from(root_path)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if availability::inspect_source(&root, None) != SourceAvailability::Available {
+        return Err(format!(
+            "Selected folder is not accessible: {}",
+            root.display()
+        ));
+    }
+
+    let db = state.0.lock().map_err(|_| "Database is locked")?;
+    let source = db
+        .source(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Source not found".to_string())?;
+    let root_path = root.to_string_lossy();
+    let samples = db
+        .source_asset_samples(id)
+        .map_err(|error| error.to_string())?;
+    if !samples.is_empty()
+        && !samples.iter().any(|(relative_path, expected_size)| {
+            let relative = PathBuf::from(relative_path);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                return false;
+            }
+            fs::symlink_metadata(root.join(relative)).is_ok_and(|metadata| {
+                metadata.file_type().is_file() && metadata.len() as i64 == *expected_size
+            })
+        })
+    {
+        return Err(
+            "Selected folder does not appear to contain files from this library source".to_string(),
+        );
+    }
+    db.update_source_location(
+        source.id,
+        &root_path,
+        availability::volume_id(&root).as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
+    db.source(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Source was not found after reconnecting".to_string())
 }
 
 #[tauri::command]
@@ -40,26 +153,54 @@ pub fn scan_source(
     state: State<'_, DatabaseState>,
     scan_state: State<'_, ScanState>,
     id: i64,
-) -> Result<usize, String> {
+) -> Result<ScanOutcome, String> {
     scan_state.0.store(false, Ordering::Relaxed);
+    let source = {
+        let db = state.0.lock().map_err(|_| "Database is locked")?;
+        db.source(id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Source not found".to_string())?
+    };
+    let root = PathBuf::from(&source.root_path);
+    let availability = availability::inspect_source(&root, source.volume_id.as_deref());
     let db = state.0.lock().map_err(|_| "Database is locked")?;
-    let source = db
+    let current = db
         .source(id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Source not found".to_string())?;
-    let root = PathBuf::from(&source.root_path);
-    if !root.is_dir() {
-        db.set_source_availability(id, "offline")
-            .map_err(|error| error.to_string())?;
-        return Err(format!("Source is offline: {}", root.display()));
+    if current.root_path != source.root_path || current.volume_id != source.volume_id {
+        return Err("Source location changed during scan setup; retry the scan".to_string());
     }
-    db.set_source_availability(id, "available")
+    db.set_source_availability(id, availability.as_str())
         .map_err(|error| error.to_string())?;
-    let cache_dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("thumbnails");
+    if availability != SourceAvailability::Available {
+        return Err(format!(
+            "Source is {}: {}",
+            availability.as_str(),
+            root.display()
+        ));
+    }
+    if source.volume_id.is_none() {
+        db.set_source_volume_id(id, availability::volume_id(&root).as_deref())
+            .map_err(|error| error.to_string())?;
+    }
+    let cache_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("thumbnails");
     let canceled = scan_state.0.clone();
-    scanner::scan(id, &root, &db, &cache_dir, canceled, |progress| {
+    let outcome = scanner::scan(id, &root, &db, &cache_dir, canceled, |progress| {
         let _ = app.emit("scan-progress", progress);
-    })
+    })?;
+    let source_availability = if outcome.complete || outcome.canceled {
+        "available"
+    } else {
+        "partial"
+    };
+    db.set_source_availability(id, source_availability)
+        .map_err(|error| error.to_string())?;
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -76,7 +217,9 @@ pub fn generate_thumbnail(
     size: Option<u32>,
 ) -> Result<String, String> {
     let db = state.0.lock().map_err(|_| "Database is locked")?;
-    let assets = db.list_assets(100000, 0).map_err(|error| error.to_string())?;
+    let assets = db
+        .list_assets(100000, 0)
+        .map_err(|error| error.to_string())?;
     let asset = assets
         .iter()
         .find(|asset| asset.id == asset_id)
@@ -87,8 +230,13 @@ pub fn generate_thumbnail(
         .find(|source| source.id == asset.source_id)
         .ok_or_else(|| "Source not found".to_string())?;
     let source_path = PathBuf::from(&source.root_path).join(&asset.relative_path);
-    let cache_dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("thumbnails");
-    let path = thumbnail::generate(&source_path, &cache_dir, size.unwrap_or(480))?;
+    let cache_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("thumbnails");
+    let path = thumbnail::generate(&source_path, &cache_dir, size.unwrap_or(480))
+        .map_err(|error| error.to_string())?;
     let cache_ref = path.to_string_lossy().to_string();
     let _ = db.set_asset_processing(
         asset.source_id,
@@ -117,7 +265,9 @@ pub fn count_assets(state: State<'_, DatabaseState>) -> Result<i64, String> {
 }
 
 #[tauri::command]
-pub fn list_destinations(state: State<'_, DatabaseState>) -> Result<Vec<ImportDestination>, String> {
+pub fn list_destinations(
+    state: State<'_, DatabaseState>,
+) -> Result<Vec<ImportDestination>, String> {
     let db = state.0.lock().map_err(|_| "Database is locked")?;
     db.list_destinations().map_err(|error| error.to_string())
 }
@@ -191,10 +341,7 @@ pub fn plan_import(
     };
     let source_root = PathBuf::from(source_root);
     let plan = planner::plan(&source_root, destination)?;
-    let mut stored_plans = plans
-        .0
-        .lock()
-        .map_err(|_| "Import plan store is locked")?;
+    let mut stored_plans = plans.0.lock().map_err(|_| "Import plan store is locked")?;
     if stored_plans.len() >= 8 {
         if let Some(expired_id) = stored_plans.keys().next().cloned() {
             stored_plans.remove(&expired_id);
@@ -222,9 +369,14 @@ pub async fn execute_import(
     cancel.0.store(false, AtomicOrdering::Relaxed);
     let canceled = cancel.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        executor::execute(&plan, &selected_ids, canceled, |progress: ImportProgress| {
-            let _ = app.emit("import-progress", progress);
-        })
+        executor::execute(
+            &plan,
+            &selected_ids,
+            canceled,
+            |progress: ImportProgress| {
+                let _ = app.emit("import-progress", progress);
+            },
+        )
     })
     .await
     .map_err(|error| error.to_string())?

@@ -138,3 +138,16 @@ The importer copies original files without decoding or re-encoding them. FFprobe
 - Selective import, progress, cancellation, safe retries, and result summary
 - Configurable exact-duplicate policy (skip or import with a unique name) and missing-date policy (filesystem date or Unknown folder)
 - Configured library destinations are rescanned after a successful import
+
+## Phase 7 features
+
+- Best-effort filesystem volume identity is stored with each source (Unix device ID and Windows volume serial when available)
+- Source status distinguishes available, offline, inaccessible, and partially scanned locations
+- Offline and missing assets remain indexed, retain cached thumbnails, and are shown with availability labels
+- Original-file actions and playback are disabled when the source or individual file is unavailable
+- Sources that return at their previous location are detected and rescanned; users can reconnect or relocate a source through the native folder picker when its mount point changes
+- Reconnection preserves the source ID and cached thumbnails, and requires the selected folder to contain at least one known indexed file when the source already has assets
+- A complete scan reconciles missing files; canceled or incomplete scans retain existing entries and never mark unseen assets as missing
+- Corrupt and unsupported media are retained with an explicit status rather than aborting the scan
+
+Volume identity is best-effort and is not uniformly available on all filesystems. When the mount path changes or a volume cannot be identified, reconnect the source manually in Settings. Availability is checked on startup, refresh and scan; Chrona does not continuously monitor mount events.

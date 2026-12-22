@@ -5,6 +5,7 @@ pub struct Source {
     pub id: i64,
     pub name: String,
     pub root_path: String,
+    pub volume_id: Option<String>,
     pub enabled: bool,
     pub availability: String,
 }
@@ -36,6 +37,14 @@ pub struct ScanProgress {
     pub processed: usize,
     pub discovered: usize,
     pub canceled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanOutcome {
+    pub processed: usize,
+    pub complete: bool,
+    pub canceled: bool,
+    pub inaccessible_entries: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

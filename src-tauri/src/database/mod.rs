@@ -20,6 +20,7 @@ impl Database {
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL,
                 root_path TEXT NOT NULL UNIQUE,
+                volume_id TEXT,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 availability TEXT NOT NULL DEFAULT 'unknown'
             );
@@ -54,6 +55,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_assets_source ON assets(source_id);
             "#,
         )?;
+        Self::migrate_source_columns(&conn)?;
         Self::migrate_asset_columns(&conn)?;
         Self::migrate_destination_columns(&conn)?;
         Ok(Self { conn })
@@ -133,6 +135,17 @@ impl Database {
         Ok(())
     }
 
+    fn migrate_source_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA table_info(sources)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !columns.iter().any(|column| column == "volume_id") {
+            conn.execute("ALTER TABLE sources ADD COLUMN volume_id TEXT", [])?;
+        }
+        Ok(())
+    }
+
     fn migrate_destination_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
         let mut stmt = conn.prepare("PRAGMA table_info(import_destinations)")?;
         let columns: Vec<String> = stmt
@@ -155,15 +168,16 @@ impl Database {
 
     pub fn list_sources(&self) -> Result<Vec<Source>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, root_path, enabled, availability FROM sources ORDER BY name",
+            "SELECT id, name, root_path, volume_id, enabled, availability FROM sources ORDER BY name",
         )?;
         stmt.query_map([], |row| {
             Ok(Source {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 root_path: row.get(2)?,
-                enabled: row.get::<_, i64>(3)? != 0,
-                availability: row.get(4)?,
+                volume_id: row.get(3)?,
+                enabled: row.get::<_, i64>(4)? != 0,
+                availability: row.get(5)?,
             })
         })?
         .collect()
@@ -254,11 +268,20 @@ impl Database {
         Ok(())
     }
 
-    pub fn add_source(&self, name: &str, root_path: &str) -> Result<i64, rusqlite::Error> {
+    pub fn add_source(
+        &self,
+        name: &str,
+        root_path: &str,
+        volume_id: Option<&str>,
+    ) -> Result<i64, rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO sources(name, root_path) VALUES (?1, ?2)
-             ON CONFLICT(root_path) DO UPDATE SET name = excluded.name",
-            params![name, root_path],
+            "INSERT INTO sources(name, root_path, volume_id, availability)
+             VALUES (?1, ?2, ?3, 'available')
+             ON CONFLICT(root_path) DO UPDATE SET
+                 name = excluded.name,
+                 volume_id = COALESCE(excluded.volume_id, sources.volume_id),
+                 availability = 'available'",
+            params![name, root_path, volume_id],
         )?;
         self.conn.query_row(
             "SELECT id FROM sources WHERE root_path = ?1",
@@ -284,15 +307,16 @@ impl Database {
     pub fn source(&self, id: i64) -> Result<Option<Source>, rusqlite::Error> {
         self.conn
             .query_row(
-                "SELECT id, name, root_path, enabled, availability FROM sources WHERE id = ?1",
+                "SELECT id, name, root_path, volume_id, enabled, availability FROM sources WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(Source {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         root_path: row.get(2)?,
-                        enabled: row.get::<_, i64>(3)? != 0,
-                        availability: row.get(4)?,
+                        volume_id: row.get(3)?,
+                        enabled: row.get::<_, i64>(4)? != 0,
+                        availability: row.get(5)?,
                     })
                 },
             )
@@ -311,6 +335,99 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_source_volume_id(
+        &self,
+        id: i64,
+        volume_id: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE sources SET volume_id = COALESCE(?1, volume_id) WHERE id = ?2",
+            params![volume_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_source_location(
+        &self,
+        id: i64,
+        root_path: &str,
+        volume_id: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE sources SET root_path = ?1, volume_id = ?2, availability = 'available'
+             WHERE id = ?3",
+            params![root_path, volume_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn source_asset_samples(
+        &self,
+        source_id: i64,
+    ) -> Result<Vec<(String, i64)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT relative_path, file_size FROM assets
+             WHERE source_id = ?1 AND substr(file_name, 1, 2) != '._'
+             ORDER BY id LIMIT 64",
+        )?;
+        stmt.query_map(params![source_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    pub fn set_asset_availability(
+        &self,
+        source_id: i64,
+        relative_path: &str,
+        availability: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE assets SET availability = ?1
+             WHERE source_id = ?2 AND relative_path = ?3",
+            params![availability, source_id, relative_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_assets_missing_except(
+        &self,
+        source_id: i64,
+        relative_paths: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS scan_seen_paths (
+                 source_id INTEGER NOT NULL,
+                 relative_path TEXT NOT NULL,
+                 PRIMARY KEY(source_id, relative_path)
+             );",
+        )?;
+        tx.execute(
+            "DELETE FROM scan_seen_paths WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR IGNORE INTO scan_seen_paths(source_id, relative_path)
+                 VALUES (?1, ?2)",
+            )?;
+            for relative_path in relative_paths {
+                insert.execute(params![source_id, relative_path])?;
+            }
+        }
+        tx.execute(
+            "UPDATE assets SET availability = 'missing'
+             WHERE source_id = ?1 AND relative_path NOT IN (
+                 SELECT relative_path FROM scan_seen_paths WHERE source_id = ?1
+             )",
+            params![source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM scan_seen_paths WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.commit()
+    }
+
     pub fn needs_indexing(
         &self,
         source_id: i64,
@@ -319,13 +436,21 @@ impl Database {
         modified_at: i64,
     ) -> Result<bool, rusqlite::Error> {
         let existing = self.conn.query_row(
-            "SELECT file_size, modified_at FROM assets
+            "SELECT file_size, modified_at, availability FROM assets
              WHERE source_id = ?1 AND relative_path = ?2",
             params![source_id, relative_path],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         );
         match existing {
-            Ok((size, modified)) => Ok(size != file_size || modified != modified_at),
+            Ok((size, modified, availability)) => Ok(size != file_size
+                || modified != modified_at
+                || matches!(availability.as_str(), "missing" | "inaccessible")),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
             Err(error) => Err(error),
         }
@@ -368,8 +493,7 @@ impl Database {
 
     pub fn count_assets(&self) -> Result<i64, rusqlite::Error> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM assets
-             WHERE availability != 'missing' AND live_photo_hidden = 0",
+            "SELECT COUNT(*) FROM assets WHERE live_photo_hidden = 0",
             [],
             |row| row.get(0),
         )
@@ -382,7 +506,7 @@ impl Database {
                       width, height, duration_ms, thumbnail_cache_ref,
                       live_video_relative, live_photo_hidden, availability
                FROM assets
-               WHERE availability != 'missing' AND live_photo_hidden = 0
+               WHERE live_photo_hidden = 0
                ORDER BY COALESCE(capture_date, '0000') DESC, file_name
                LIMIT ?1 OFFSET ?2"#,
         )?;
@@ -476,7 +600,7 @@ mod tests {
     #[test]
     fn creates_sources_and_assets() {
         let db = temp_database();
-        let id = db.add_source("Photos", "/tmp/photos").unwrap();
+        let id = db.add_source("Photos", "/tmp/photos", None).unwrap();
         db.upsert_asset(
             id,
             "2026/photo.jpg",
@@ -499,7 +623,7 @@ mod tests {
     #[test]
     fn rebuilds_pairs_for_existing_indexed_assets_and_hides_video() {
         let db = temp_database();
-        let id = db.add_source("Photos", "/tmp/photos").unwrap();
+        let id = db.add_source("Photos", "/tmp/photos", None).unwrap();
         for (path, name, extension, kind) in [
             ("2026/IMG_1234.HEIC", "IMG_1234.HEIC", "heic", "image"),
             ("2026/IMG_1234.MOV", "IMG_1234.MOV", "mov", "video"),
@@ -536,7 +660,7 @@ mod tests {
     #[test]
     fn does_not_hide_ambiguous_matching_stills() {
         let db = temp_database();
-        let id = db.add_source("Photos", "/tmp/photos").unwrap();
+        let id = db.add_source("Photos", "/tmp/photos", None).unwrap();
         for (path, name, extension, kind) in [
             ("IMG_1234.HEIC", "IMG_1234.HEIC", "heic", "image"),
             ("IMG_1234.JPG", "IMG_1234.JPG", "jpg", "image"),
@@ -550,5 +674,59 @@ mod tests {
 
         assert_eq!(db.rebuild_live_pairs().unwrap(), 0);
         assert_eq!(db.count_assets().unwrap(), 3);
+    }
+
+    #[test]
+    fn keeps_missing_assets_and_reconciles_only_unseen_paths() {
+        let db = temp_database();
+        let id = db.add_source("Photos", "/tmp/photos", None).unwrap();
+        for (path, name) in [
+            ("present.jpg", "present.jpg"),
+            ("missing.jpg", "missing.jpg"),
+        ] {
+            db.upsert_asset(
+                id, path, name, "jpg", "image", 123, 100, None, None, None, None,
+            )
+            .unwrap();
+        }
+
+        db.mark_assets_missing_except(id, &["present.jpg".to_string()])
+            .unwrap();
+
+        let assets = db.list_assets(100, 0).unwrap();
+        assert_eq!(db.count_assets().unwrap(), 2);
+        assert_eq!(
+            assets
+                .iter()
+                .find(|asset| asset.file_name == "missing.jpg")
+                .unwrap()
+                .availability,
+            "missing"
+        );
+        assert_eq!(
+            assets
+                .iter()
+                .find(|asset| asset.file_name == "present.jpg")
+                .unwrap()
+                .availability,
+            "available"
+        );
+    }
+
+    #[test]
+    fn updates_source_location_without_replacing_source_identity() {
+        let db = temp_database();
+        let id = db
+            .add_source("Photos", "/old/volume/photos", Some("volume-old"))
+            .unwrap();
+
+        db.update_source_location(id, "/new/volume/photos", Some("volume-new"))
+            .unwrap();
+
+        let source = db.source(id).unwrap().unwrap();
+        assert_eq!(source.id, id);
+        assert_eq!(source.root_path, "/new/volume/photos");
+        assert_eq!(source.volume_id.as_deref(), Some("volume-new"));
+        assert_eq!(source.availability, "available");
     }
 }

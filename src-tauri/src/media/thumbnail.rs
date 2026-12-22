@@ -2,6 +2,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ThumbnailError {
+    #[error("{0}")]
+    Io(String),
+    #[error("Media could not be decoded: {0}")]
+    Corrupt(String),
+    #[error("No compatible thumbnail decoder is available")]
+    Unsupported,
+}
+
 fn ffmpeg_available() -> bool {
     Command::new("ffmpeg").arg("-version").output().is_ok()
 }
@@ -12,8 +22,12 @@ pub fn thumbnail_path(cache_dir: &Path, source_path: &Path, size: u32, modified:
     cache_dir.join(format!("{digest}.jpg"))
 }
 
-pub fn generate(source_path: &Path, cache_dir: &Path, size: u32) -> Result<PathBuf, String> {
-    fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
+pub fn generate(
+    source_path: &Path,
+    cache_dir: &Path,
+    size: u32,
+) -> Result<PathBuf, ThumbnailError> {
+    fs::create_dir_all(cache_dir).map_err(|error| ThumbnailError::Io(error.to_string()))?;
     let modified = fs::metadata(source_path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
@@ -38,11 +52,13 @@ pub fn generate(source_path: &Path, cache_dir: &Path, size: u32) -> Result<PathB
     ) {
         let image = image::ImageReader::open(source_path)
             .and_then(|reader| reader.with_guessed_format())
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ThumbnailError::Io(error.to_string()))?
             .decode()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ThumbnailError::Corrupt(error.to_string()))?;
         let thumbnail = image.thumbnail(size, size);
-        thumbnail.save(&temp).map_err(|error| error.to_string())?;
+        thumbnail
+            .save(&temp)
+            .map_err(|error| ThumbnailError::Io(error.to_string()))?;
     } else if ffmpeg_available() {
         let seek = if matches!(extension.as_str(), "mp4" | "mov" | "m4v") {
             vec!["-ss".to_string(), "00:00:01".to_string()]
@@ -60,19 +76,21 @@ pub fn generate(source_path: &Path, cache_dir: &Path, size: u32) -> Result<PathB
                 "scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"
             ))
             .arg(&temp);
-        let status = command.status().map_err(|error| error.to_string())?;
+        let status = command
+            .status()
+            .map_err(|error| ThumbnailError::Io(error.to_string()))?;
         if !status.success() {
-            return Err("FFmpeg could not generate a thumbnail".to_string());
+            return Err(ThumbnailError::Unsupported);
         }
     } else {
-        return Err("No compatible thumbnail decoder is available".to_string());
+        return Err(ThumbnailError::Unsupported);
     }
 
     if temp.exists() {
-        fs::rename(&temp, &output).map_err(|error| error.to_string())?;
+        fs::rename(&temp, &output).map_err(|error| ThumbnailError::Io(error.to_string()))?;
         Ok(output)
     } else {
-        Err("Thumbnail generation produced no output".to_string())
+        Err(ThumbnailError::Unsupported)
     }
 }
 

@@ -31,8 +31,16 @@ type Source = {
   id: number
   name: string
   root_path: string
+  volume_id: string | null
   enabled: boolean
   availability: string
+}
+
+type ScanOutcome = {
+  processed: number
+  complete: boolean
+  canceled: boolean
+  inaccessible_entries: number
 }
 
 type Asset = {
@@ -121,10 +129,12 @@ function App() {
   const [thumbnailSize, setThumbnailSize] = useState(176)
   const [sourcesById, setSourcesById] = useState<Record<number, Source>>({})
   const [scanProgress, setScanProgress] = useState<{ processed: number; discovered: number } | null>(null)
+  const [sourceError, setSourceError] = useState('')
   const [assetTotal, setAssetTotal] = useState(0)
   const [visibleDate, setVisibleDate] = useState('')
   const galleryRef = useRef<HTMLDivElement>(null)
   const galleryScrollTop = useRef(0)
+  const scanSourceRef = useRef<(id: number) => Promise<void>>(async () => {})
   const [galleryWidth, setGalleryWidth] = useState(1000)
   const [selectedYear, setSelectedYear] = useState<string | null>(null)
   const [zoom, setZoom] = useState(1)
@@ -151,12 +161,31 @@ function App() {
       invoke<number>('count_assets'),
       invoke<ImportDestination[]>('list_destinations'),
     ])
-    setSources(nextSources)
+    const sourcesBeingChecked = nextSources.map((source) =>
+      source.availability === 'available' ? { ...source, availability: 'checking' } : source,
+    )
+    setSources(sourcesBeingChecked)
     setAssets(nextAssets)
     setAssetTotal(total)
     setDestinations(nextDestinations)
     setSelectedDestinationId((current) => current ?? nextDestinations[0]?.id ?? null)
-    setSourcesById(Object.fromEntries(nextSources.map((source) => [source.id, source])))
+    setSourcesById(Object.fromEntries(sourcesBeingChecked.map((source) => [source.id, source])))
+    nextSources.forEach((source) => {
+      void invoke<Source>('refresh_source_availability', { id: source.id })
+        .then((checkedSource) => {
+          setSources((current) => current.map((item) =>
+            item.id === checkedSource.id ? checkedSource : item,
+          ))
+          setSourcesById((current) => ({ ...current, [checkedSource.id]: checkedSource }))
+          if (
+            ['offline', 'inaccessible'].includes(source.availability)
+            && checkedSource.availability === 'available'
+          ) {
+            void scanSourceRef.current(source.id)
+          }
+        })
+        .catch((error: unknown) => setSourceError(String(error)))
+    })
   }
 
   useEffect(() => {
@@ -190,19 +219,56 @@ function App() {
     if (!selectedFolder) return
     const rootPath = Array.isArray(selectedFolder) ? selectedFolder[0] : selectedFolder
     const name = rootPath.split(/[\\/]/).filter(Boolean).pop() || 'Photo Library'
-    await invoke('add_source', { name, rootPath })
-    await refresh()
+    try {
+      await invoke('add_source', { name, rootPath })
+      setSourceError('')
+      await refresh()
+    } catch (error) {
+      setSourceError(String(error))
+    }
   }
 
   const removeSource = async (id: number) => {
-    await invoke('remove_source', { id })
-    await refresh()
+    try {
+      await invoke('remove_source', { id })
+      setSourceError('')
+      await refresh()
+    } catch (error) {
+      setSourceError(String(error))
+    }
   }
 
   const scanSource = async (id: number) => {
     setScanProgress({ processed: 0, discovered: 0 })
-    await invoke<number>('scan_source', { id })
-    await refresh()
+    try {
+      const outcome = await invoke<ScanOutcome>('scan_source', { id })
+      setSourceError(
+        outcome.complete || outcome.canceled
+          ? ''
+          : `Scan incomplete. ${outcome.inaccessible_entries} inaccessible entries were found; existing assets were retained.`,
+      )
+    } catch (error) {
+      setSourceError(String(error))
+    } finally {
+      setScanProgress(null)
+      await refresh()
+    }
+  }
+  scanSourceRef.current = scanSource
+
+  const reconnectSource = async (id: number) => {
+    const selectedFolder = await open({ directory: true, multiple: false })
+    if (!selectedFolder) return
+    const rootPath = Array.isArray(selectedFolder) ? selectedFolder[0] : selectedFolder
+    try {
+      const source = await invoke<Source>('reconnect_source', { id, rootPath })
+      setSourceError('')
+      setSources((current) => current.map((item) => item.id === id ? source : item))
+      setSourcesById((current) => ({ ...current, [id]: source }))
+      await scanSource(id)
+    } catch (error) {
+      setSourceError(String(error))
+    }
   }
 
   const cancelScan = async () => {
@@ -327,11 +393,51 @@ function App() {
     return convertFileSrc(absolutePath)
   }
 
-  const thumbnailUrl = (asset: Asset) =>
-    asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : mediaUrl(asset)
+  const canReadOriginal = (asset: Asset) => {
+    const sourceAvailability = sourcesById[asset.source_id]?.availability
+    return (sourceAvailability === 'available' || sourceAvailability === 'partial')
+      && asset.availability !== 'missing'
+      && asset.availability !== 'inaccessible'
+  }
+
+  const cachedPreviewUrl = (asset: Asset) =>
+    asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : null
+
+  const previewUrl = (asset: Asset) => {
+    const cachedPreview = cachedPreviewUrl(asset)
+    if (cachedPreview) return cachedPreview
+    return canReadOriginal(asset) ? mediaUrl(asset) : null
+  }
+
+  const availabilityLabel = (asset: Asset) => {
+    const source = sourcesById[asset.source_id]
+    if (source?.availability === 'offline') return 'Source offline'
+    if (source?.availability === 'inaccessible') return 'Source inaccessible'
+    if (asset.availability === 'missing') return 'File missing'
+    if (asset.availability === 'inaccessible') return 'File inaccessible'
+    if (source?.availability === 'checking') return 'Checking source'
+    if (asset.availability === 'corrupt') return 'Corrupted file'
+    if (asset.availability === 'unsupported') return 'Unsupported file'
+    if (source?.availability === 'partial') return 'Source scan incomplete'
+    return 'Available'
+  }
+
+  const hasAvailabilityIssue = (asset: Asset) =>
+    asset.availability !== 'available'
+    || (sourcesById[asset.source_id] !== undefined
+      && sourcesById[asset.source_id].availability !== 'available')
+
+  const sourceStatusLabel = (source: Source) => {
+    if (source.availability === 'offline') return 'Offline'
+    if (source.availability === 'inaccessible') return 'Inaccessible'
+    if (source.availability === 'partial') return 'Scan incomplete'
+    if (source.availability === 'available') return 'Available'
+    if (source.availability === 'checking') return 'Checking…'
+    return 'Not checked'
+  }
 
   const liveVideoUrl = (asset: Asset) => {
-    if (!asset.live_video_relative) return ''
+    if (!asset.live_video_relative || !canReadOriginal(asset)) return ''
     const source = sourcesById[asset.source_id]
     if (!source) return ''
     return convertFileSrc(`${source.root_path}/${asset.live_video_relative}`)
@@ -506,7 +612,7 @@ function App() {
     const index = assets.findIndex((asset) => asset.id === selected.id)
     ;[-1, 1].forEach((direction) => {
       const asset = assets[index + direction]
-      if (asset?.media_type === 'image') {
+      if (asset?.media_type === 'image' && canReadOriginal(asset)) {
         const image = new Image()
         image.src = mediaUrl(asset)
       }
@@ -514,7 +620,7 @@ function App() {
   }, [selected, assets, sourcesById])
 
   const revealOriginal = async () => {
-    if (!selected) return
+    if (!selected || !canReadOriginal(selected)) return
     const source = sourcesById[selected.source_id]
     if (!source) return
     await revealItemInDir(`${source.root_path}/${selected.relative_path}`)
@@ -601,6 +707,12 @@ function App() {
 
         {section === 'Library' && (
           <>
+            {sources.some((source) => source.availability !== 'available') && (
+              <div className="source-offline-banner">
+                Some sources are offline, inaccessible, or partially scanned. Cached previews remain available when present.
+              </div>
+            )}
+            {sourceError && <div className="source-error" role="alert">{sourceError}</div>}
             <div className="gallery-toolbar">
               <div className="segmented">
                 {(['All', 'Months', 'Years'] as ViewMode[]).map((mode) => (
@@ -665,8 +777,10 @@ function App() {
                             }}
                             title={`Open ${row.label}`}
                           >
-                            {row.items[0] && (
-                              <img src={thumbnailUrl(row.items[0])} alt="" loading="lazy" />
+                            {row.items[0] && previewUrl(row.items[0]) ? (
+                              <img src={previewUrl(row.items[0]) ?? ''} alt="" loading="lazy" />
+                            ) : (
+                              <div className="media-placeholder"><ImageIcon size={24} /></div>
                             )}
                             <span>{row.label}</span>
                             <small>{row.items.length} items</small>
@@ -688,7 +802,7 @@ function App() {
                                   onClick={() => openMedia(asset)}
                                   title={`${asset.file_name} · ${dateLabel(asset)}`}
                                 >
-                                  {asset.live_video_relative && livePlayingId === asset.id ? (
+                                  {asset.live_video_relative && livePlayingId === asset.id && canReadOriginal(asset) ? (
                                     <video
                                       src={liveVideoUrl(asset)}
                                       muted
@@ -698,17 +812,28 @@ function App() {
                                       onError={() => setLivePlayingId(null)}
                                     />
                                   ) : (
-                                    <img src={thumbnailUrl(asset)} alt={asset.file_name} loading="lazy" />
+                                    previewUrl(asset) ? (
+                                      <img src={previewUrl(asset) ?? ''} alt={asset.file_name} loading="lazy" />
+                                    ) : (
+                                      <span className="media-placeholder"><ImageIcon size={24} /></span>
+                                    )
+                                  )}
+                                  {hasAvailabilityIssue(asset) && (
+                                    <span className="availability-badge">{availabilityLabel(asset)}</span>
                                   )}
                                   {asset.live_video_relative && (
                                     <button
                                       className="live-badge"
+                                      disabled={!canReadOriginal(asset)}
                                       onClick={(event) => {
+                                        if (!canReadOriginal(asset)) return
                                         event.stopPropagation()
                                         setLivePinned((value) => !value)
                                         setLivePlayingId((current) => current === asset.id ? null : asset.id)
                                       }}
-                                      onMouseEnter={() => setLivePlayingId(asset.id)}
+                                      onMouseEnter={() => {
+                                        if (canReadOriginal(asset)) setLivePlayingId(asset.id)
+                                      }}
                                       onMouseLeave={() => {
                                         if (!livePinned) setLivePlayingId(null)
                                       }}
@@ -879,14 +1004,25 @@ function App() {
         {section === 'Settings' && (
           <div className="panel settings-panel">
             <h2>Library sources</h2>
+            {sourceError && <div className="source-error" role="alert">{sourceError}</div>}
             {sources.length === 0 && <p>No source folders configured.</p>}
             {sources.map((source) => (
               <div className="source-row" key={source.id}>
                 <div>
                   <strong>{source.name}</strong>
                   <span>{source.root_path}</span>
+                  <span className={`source-status ${source.availability}`}>
+                    {sourceStatusLabel(source)}
+                  </span>
                 </div>
                 <div className="source-actions">
+                  <button
+                    className="icon-button"
+                    title={source.availability === 'available' ? 'Relocate source' : 'Reconnect source'}
+                    onClick={() => void reconnectSource(source.id)}
+                  >
+                    <FolderOpen size={16} />
+                  </button>
                   <button className="icon-button" title="Scan" onClick={() => void scanSource(source.id)}><ScanLine size={16} /></button>
                   <button className="icon-button danger" title="Remove" onClick={() => void removeSource(source.id)}><Trash2 size={16} /></button>
                 </div>
@@ -999,7 +1135,12 @@ function App() {
                   </button>
                 </>
               )}
-              <button className="icon-button" title="Reveal in Finder or Explorer" onClick={() => void revealOriginal()}>
+              <button
+                className="icon-button"
+                title="Reveal in Finder or Explorer"
+                disabled={!canReadOriginal(selected)}
+                onClick={() => void revealOriginal()}
+              >
                 <FolderOpen size={17} />
               </button>
               <button className="icon-button" title="Metadata" onClick={() => setMetadataOpen((value) => !value)}>
@@ -1009,11 +1150,15 @@ function App() {
                 <button
                   className="icon-button live-viewer-button"
                   title="Play Live Photo"
+                  disabled={!canReadOriginal(selected)}
                   onClick={() => {
+                    if (!canReadOriginal(selected)) return
                     setLivePinned((value) => !value)
                     setLivePlayingId((current) => current === selected.id ? null : selected.id)
                   }}
-                  onMouseEnter={() => setLivePlayingId(selected.id)}
+                  onMouseEnter={() => {
+                    if (canReadOriginal(selected)) setLivePlayingId(selected.id)
+                  }}
                   onMouseLeave={() => {
                     if (!livePinned) setLivePlayingId(null)
                   }}
@@ -1028,7 +1173,7 @@ function App() {
           </div>
           <button className="viewer-arrow left" onClick={() => navigateMedia(-1)}><ChevronLeft size={26} /></button>
           <div className="viewer-media">
-            {selected.media_type === 'video' ? (
+            {selected.media_type === 'video' && canReadOriginal(selected) ? (
               <video src={mediaUrl(selected)} controls autoPlay muted />
             ) : (
               <div
@@ -1049,7 +1194,7 @@ function App() {
                 onPointerUp={() => setDragStart(null)}
                 onPointerCancel={() => setDragStart(null)}
               >
-                {selected.live_video_relative && livePlayingId === selected.id ? (
+                {selected.live_video_relative && livePlayingId === selected.id && canReadOriginal(selected) ? (
                   <video
                     className="live-viewer-video"
                     src={liveVideoUrl(selected)}
@@ -1063,14 +1208,21 @@ function App() {
                     }}
                     onError={() => setLivePlayingId(null)}
                   />
-                ) : sourcesById[selected.source_id]?.availability === 'offline' ? (
+                ) : !canReadOriginal(selected)
+                  || (selected.media_type === 'image'
+                    && ['corrupt', 'unsupported'].includes(selected.availability)) ? (
                   <div className="offline-preview">
-                    <img
-                      src={thumbnailUrl(selected)}
-                      alt={selected.file_name}
-                      style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-                    />
-                    <span>Source offline · showing cached preview</span>
+                    {cachedPreviewUrl(selected) && (
+                      <img
+                        src={cachedPreviewUrl(selected) ?? ''}
+                        alt={selected.file_name}
+                        style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                      />
+                    )}
+                    {!cachedPreviewUrl(selected) && (
+                      <div className="media-placeholder"><ImageIcon size={32} /></div>
+                    )}
+                    <span>{availabilityLabel(selected)}{cachedPreviewUrl(selected) ? ' · showing cached preview' : ''}</span>
                   </div>
                 ) : (
                   <img
@@ -1099,7 +1251,7 @@ function App() {
                 {selected.duration_ms && (
                   <><dt>Duration</dt><dd>{formatDuration(selected.duration_ms)}</dd></>
                 )}
-                <dt>Availability</dt><dd>{sourcesById[selected.source_id]?.availability || selected.availability}</dd>
+                <dt>Availability</dt><dd>{availabilityLabel(selected)}</dd>
               </dl>
             </aside>
           )}

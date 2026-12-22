@@ -6,9 +6,9 @@ mod library;
 mod media;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use tauri::Manager;
 
 pub struct ScanState(pub Arc<AtomicBool>);
@@ -42,6 +42,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_sources,
             commands::add_source,
+            commands::refresh_source_availability,
+            commands::reconnect_source,
             commands::remove_source,
             commands::scan_source,
             commands::cancel_scan,
