@@ -58,6 +58,12 @@ impl Database {
         Self::migrate_source_columns(&conn)?;
         Self::migrate_asset_columns(&conn)?;
         Self::migrate_destination_columns(&conn)?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_visible_order
+             ON assets(COALESCE(capture_date, '0000') DESC, file_name, id)
+             WHERE live_photo_hidden = 0",
+            [],
+        )?;
         Ok(Self { conn })
     }
 
@@ -499,6 +505,20 @@ impl Database {
         )
     }
 
+    pub fn asset(&self, id: i64) -> Result<Option<Asset>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                r#"SELECT id, source_id, relative_path, file_name, extension, media_type,
+                          file_size, modified_at, capture_date, capture_date_source,
+                          width, height, duration_ms, thumbnail_cache_ref,
+                          live_video_relative, live_photo_hidden, availability
+                   FROM assets WHERE id = ?1"#,
+                params![id],
+                asset_from_row,
+            )
+            .optional()
+    }
+
     pub fn list_assets(&self, limit: i64, offset: i64) -> Result<Vec<Asset>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             r#"SELECT id, source_id, relative_path, file_name, extension, media_type,
@@ -507,30 +527,10 @@ impl Database {
                       live_video_relative, live_photo_hidden, availability
                FROM assets
                WHERE live_photo_hidden = 0
-               ORDER BY COALESCE(capture_date, '0000') DESC, file_name
+               ORDER BY COALESCE(capture_date, '0000') DESC, file_name, id
                LIMIT ?1 OFFSET ?2"#,
         )?;
-        let rows = stmt.query_map(params![limit, offset], |row| {
-            Ok(Asset {
-                id: row.get(0)?,
-                source_id: row.get(1)?,
-                relative_path: row.get(2)?,
-                file_name: row.get(3)?,
-                extension: row.get(4)?,
-                media_type: row.get(5)?,
-                file_size: row.get(6)?,
-                modified_at: row.get(7)?,
-                capture_date: row.get(8)?,
-                capture_date_source: row.get(9)?,
-                width: row.get(10)?,
-                height: row.get(11)?,
-                duration_ms: row.get(12)?,
-                thumbnail_cache_ref: row.get(13)?,
-                live_video_relative: row.get(14)?,
-                live_photo_hidden: row.get::<_, i64>(15)? != 0,
-                availability: row.get(16)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit, offset], asset_from_row)?;
         rows.collect()
     }
 
@@ -583,6 +583,28 @@ impl Database {
     }
 }
 
+fn asset_from_row(row: &rusqlite::Row<'_>) -> Result<Asset, rusqlite::Error> {
+    Ok(Asset {
+        id: row.get(0)?,
+        source_id: row.get(1)?,
+        relative_path: row.get(2)?,
+        file_name: row.get(3)?,
+        extension: row.get(4)?,
+        media_type: row.get(5)?,
+        file_size: row.get(6)?,
+        modified_at: row.get(7)?,
+        capture_date: row.get(8)?,
+        capture_date_source: row.get(9)?,
+        width: row.get(10)?,
+        height: row.get(11)?,
+        duration_ms: row.get(12)?,
+        thumbnail_cache_ref: row.get(13)?,
+        live_video_relative: row.get(14)?,
+        live_photo_hidden: row.get::<_, i64>(15)? != 0,
+        availability: row.get(16)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +640,119 @@ mod tests {
 
         assert_eq!(db.list_sources().unwrap().len(), 1);
         assert_eq!(db.list_assets(100, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn looks_up_one_asset_and_uses_the_visible_order_index() {
+        let db = temp_database();
+        let source_id = db.add_source("Photos", "/tmp/photos", None).unwrap();
+        db.upsert_asset(
+            source_id,
+            "photo.jpg",
+            "photo.jpg",
+            "jpg",
+            "image",
+            123,
+            100,
+            Some("2026-01-01 12:00:00"),
+            Some("exif"),
+            None,
+            None,
+        )
+        .unwrap();
+        let asset_id = db.list_assets(1, 0).unwrap()[0].id;
+
+        assert_eq!(db.asset(asset_id).unwrap().unwrap().file_name, "photo.jpg");
+
+        let mut statement = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM assets WHERE live_photo_hidden = 0
+                 ORDER BY COALESCE(capture_date, '0000') DESC, file_name, id
+                 LIMIT 500 OFFSET 0",
+            )
+            .unwrap();
+        let details = statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_assets_visible_order"))
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_tables_before_creating_current_indexes() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("chrona-legacy-{unique}.db"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    availability TEXT NOT NULL DEFAULT 'unknown'
+                 );
+                 CREATE TABLE assets (
+                    id INTEGER PRIMARY KEY,
+                    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    extension TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    capture_date TEXT,
+                    capture_date_source TEXT,
+                    width INTEGER,
+                    height INTEGER,
+                    availability TEXT NOT NULL DEFAULT 'available',
+                    UNIQUE(source_id, relative_path)
+                 );
+                 CREATE TABLE import_destinations (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    folder_template TEXT NOT NULL DEFAULT '{YYYY}/{MM}/{DD}'
+                 );
+                 INSERT INTO sources(id, name, root_path) VALUES (1, 'Photos', '/photos');
+                 INSERT INTO assets(
+                    id, source_id, relative_path, file_name, extension, media_type,
+                    file_size, modified_at
+                 ) VALUES (1, 1, 'photo.jpg', 'photo.jpg', 'jpg', 'image', 123, 100);
+                 INSERT INTO import_destinations(id, name, root_path)
+                    VALUES (1, 'Imports', '/imports');",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(path.clone()).unwrap();
+        assert_eq!(db.source(1).unwrap().unwrap().volume_id, None);
+        assert_eq!(db.asset(1).unwrap().unwrap().availability, "available");
+        let destination = db.destination(1).unwrap().unwrap();
+        assert_eq!(destination.duplicate_policy, "skip");
+        assert_eq!(destination.missing_date_policy, "filesystem");
+        let order_index_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_assets_visible_order')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(order_index_exists);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

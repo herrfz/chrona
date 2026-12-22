@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThumbnailError {
@@ -13,7 +16,12 @@ pub enum ThumbnailError {
 }
 
 fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
+    *FFMPEG_AVAILABLE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
 }
 
 pub fn thumbnail_path(cache_dir: &Path, source_path: &Path, size: u32, modified: u64) -> PathBuf {

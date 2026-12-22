@@ -6,9 +6,10 @@ use crate::importer::{executor, planner};
 use crate::library::availability::{self, SourceAvailability};
 use crate::library::scanner;
 use crate::media::thumbnail;
-use crate::{ImportCancelState, ImportState, ScanState};
+use crate::{ImportCancelState, ImportState, LibraryOperationLock, ScanState};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::TryLockError;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -89,9 +90,14 @@ pub fn refresh_source_availability(
 #[tauri::command]
 pub fn reconnect_source(
     state: State<'_, DatabaseState>,
+    operation_lock: State<'_, LibraryOperationLock>,
     id: i64,
     root_path: String,
 ) -> Result<Source, String> {
+    let _operation_guard = operation_lock
+        .0
+        .lock()
+        .map_err(|_| "Library operation lock is poisoned".to_string())?;
     let root = PathBuf::from(root_path)
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -142,7 +148,15 @@ pub fn reconnect_source(
 }
 
 #[tauri::command]
-pub fn remove_source(state: State<'_, DatabaseState>, id: i64) -> Result<(), String> {
+pub fn remove_source(
+    state: State<'_, DatabaseState>,
+    operation_lock: State<'_, LibraryOperationLock>,
+    id: i64,
+) -> Result<(), String> {
+    let _operation_guard = operation_lock
+        .0
+        .lock()
+        .map_err(|_| "Library operation lock is poisoned".to_string())?;
     let db = state.0.lock().map_err(|_| "Database is locked")?;
     db.remove_source(id).map_err(|error| error.to_string())
 }
@@ -152,8 +166,15 @@ pub fn scan_source(
     app: AppHandle,
     state: State<'_, DatabaseState>,
     scan_state: State<'_, ScanState>,
+    operation_lock: State<'_, LibraryOperationLock>,
     id: i64,
 ) -> Result<ScanOutcome, String> {
+    let _operation_guard = operation_lock.0.try_lock().map_err(|error| match error {
+        TryLockError::Poisoned(_) => "Library operation lock is poisoned".to_string(),
+        TryLockError::WouldBlock => {
+            "Another library scan or source change is already in progress".to_string()
+        }
+    })?;
     scan_state.0.store(false, Ordering::Relaxed);
     let source = {
         let db = state.0.lock().map_err(|_| "Database is locked")?;
@@ -184,13 +205,14 @@ pub fn scan_source(
         db.set_source_volume_id(id, availability::volume_id(&root).as_deref())
             .map_err(|error| error.to_string())?;
     }
+    drop(db);
     let cache_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?
         .join("thumbnails");
     let canceled = scan_state.0.clone();
-    let outcome = scanner::scan(id, &root, &db, &cache_dir, canceled, |progress| {
+    let outcome = scanner::scan(id, &root, &state.0, &cache_dir, canceled, |progress| {
         let _ = app.emit("scan-progress", progress);
     })?;
     let source_availability = if outcome.complete || outcome.canceled {
@@ -198,6 +220,7 @@ pub fn scan_source(
     } else {
         "partial"
     };
+    let db = state.0.lock().map_err(|_| "Database is locked")?;
     db.set_source_availability(id, source_availability)
         .map_err(|error| error.to_string())?;
     Ok(outcome)
@@ -216,19 +239,18 @@ pub fn generate_thumbnail(
     asset_id: i64,
     size: Option<u32>,
 ) -> Result<String, String> {
-    let db = state.0.lock().map_err(|_| "Database is locked")?;
-    let assets = db
-        .list_assets(100000, 0)
-        .map_err(|error| error.to_string())?;
-    let asset = assets
-        .iter()
-        .find(|asset| asset.id == asset_id)
-        .ok_or_else(|| "Asset not found".to_string())?;
-    let sources = db.list_sources().map_err(|error| error.to_string())?;
-    let source = sources
-        .iter()
-        .find(|source| source.id == asset.source_id)
-        .ok_or_else(|| "Source not found".to_string())?;
+    let (asset, source) = {
+        let db = state.0.lock().map_err(|_| "Database is locked")?;
+        let asset = db
+            .asset(asset_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Asset not found".to_string())?;
+        let source = db
+            .source(asset.source_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Source not found".to_string())?;
+        (asset, source)
+    };
     let source_path = PathBuf::from(&source.root_path).join(&asset.relative_path);
     let cache_dir = app
         .path()
@@ -238,12 +260,14 @@ pub fn generate_thumbnail(
     let path = thumbnail::generate(&source_path, &cache_dir, size.unwrap_or(480))
         .map_err(|error| error.to_string())?;
     let cache_ref = path.to_string_lossy().to_string();
-    let _ = db.set_asset_processing(
+    let db = state.0.lock().map_err(|_| "Database is locked")?;
+    db.set_asset_processing(
         asset.source_id,
         &asset.relative_path,
         None,
         Some(cache_ref.as_str()),
-    );
+    )
+    .map_err(|error| error.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
 

@@ -70,10 +70,17 @@ npm run tauri -- build
 
 - macOS: Xcode Command Line Tools are required.
 - Windows: Microsoft C++ Build Tools and WebView2 are required.
-- Linux: install GTK3, WebKitGTK, AppIndicator, librsvg, and libappindicator development packages for your distribution.
+- Linux: install GTK3, WebKitGTK 4.1, Ayatana AppIndicator, librsvg, and the standard build tools for your distribution. On Ubuntu:
 
-External HEIC and video decoding support is not yet implemented. HEIC images and unsupported codecs require OS-native or FFmpeg-based fallback processing in later phases.
-The importer copies original files without decoding or re-encoding them. FFprobe is optional for reading video creation dates; without it, the planner falls back to filename, folder, and filesystem dates.
+  ```bash
+  sudo apt-get install build-essential curl file libayatana-appindicator3-dev \
+    libgtk-3-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf
+  ```
+
+- Windows MSI builds require the optional VBScript Windows feature; it is enabled on most Windows installations.
+
+FFmpeg and FFprobe are optional runtime dependencies for HEIC/video thumbnails, video duration, and video creation dates. They are not bundled; install them and make them available on `PATH` for the fallback decoders. Native WebView video playback depends on the codecs installed on each operating system.
+The importer copies original files without decoding or re-encoding them. Without FFprobe, the planner falls back to filename, folder, and filesystem dates.
 
 ## Phase 2 features
 
@@ -151,3 +158,27 @@ The importer copies original files without decoding or re-encoding them. FFprobe
 - Corrupt and unsupported media are retained with an explicit status rather than aborting the scan
 
 Volume identity is best-effort and is not uniformly available on all filesystems. When the mount path changes or a volume cannot be identified, reconnect the source manually in Settings. Availability is checked on startup, refresh and scan; Chrona does not continuously monitor mount events.
+
+## Phase 8 features
+
+- Indexed chronological gallery ordering and deterministic pagination
+- Direct asset lookup for thumbnail requests instead of loading the entire library
+- Scans release the database lock while traversing files and processing media, so gallery queries remain responsive
+- Concurrent scans are prevented, and source relocation/removal waits until a scan finishes
+- Pagination prevents duplicate concurrent page requests
+- The release bundle uses a unique application identifier and migrates an existing `com.tauri.dev` database and thumbnail cache without overwriting a newer database
+- CI runs frontend lint/build and Rust formatting, tests, and checks
+- CI creates native Linux `.deb`, macOS `.dmg`, and Windows `.msi` artifacts
+
+## Packaging
+
+The CI workflow runs on pushes, pull requests, and manual dispatches. Downloadable build artifacts are attached to the workflow run. These packages are unsigned; macOS Gatekeeper and Windows SmartScreen may show warnings. On first launch after upgrading from the development identifier, Chrona takes a consistent SQLite backup and copies cached thumbnails from the old app-data directory; it leaves the old data in place.
+
+For a local native package, install the platform prerequisites above and run:
+
+```bash
+npm ci
+npm run tauri -- build
+```
+
+Tauri writes the platform bundle under `src-tauri/target/release/bundle`. The CI matrix currently builds the macOS Intel, Windows x64, and Ubuntu 22.04 packages. Build on an Apple Silicon Mac for a native Apple Silicon package; cross-architecture macOS packaging is not currently part of CI.

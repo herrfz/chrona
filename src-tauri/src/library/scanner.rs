@@ -10,8 +10,23 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
+
+static FILENAME_CAPTURE_PATTERN: OnceLock<Regex> = OnceLock::new();
+static FFPROBE_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+fn with_database<T>(
+    database: &Mutex<Database>,
+    operation: impl FnOnce(&Database) -> Result<T, rusqlite::Error>,
+) -> Result<T, String> {
+    let database = database
+        .lock()
+        .map_err(|_| "Database is locked".to_string())?;
+    operation(&database).map_err(|error| error.to_string())
+}
 
 fn media_type(extension: &str) -> Option<&'static str> {
     match extension.to_ascii_lowercase().as_str() {
@@ -42,7 +57,10 @@ fn capture_from_exif(path: &Path) -> Option<(String, i64, i64)> {
 
 fn filename_capture(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy();
-    let regex = Regex::new(r"(?:^|[^0-9])(20\d{2})[-_.]?([01]\d)[-_.]?([0-3]\d)").ok()?;
+    let regex = FILENAME_CAPTURE_PATTERN.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9])(20\d{2})[-_.]?([01]\d)[-_.]?([0-3]\d)")
+            .expect("capture-date regex is valid")
+    });
     let captures = regex.captures(&name)?;
     Some(format!(
         "{}-{}-{} 12:00:00",
@@ -58,6 +76,14 @@ fn image_dimensions(path: &Path) -> Option<(i64, i64)> {
 }
 
 fn video_duration(path: &Path) -> Option<i64> {
+    if !*FFPROBE_AVAILABLE.get_or_init(|| {
+        Command::new("ffprobe")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }) {
+        return None;
+    }
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -85,7 +111,7 @@ fn video_duration(path: &Path) -> Option<i64> {
 pub fn scan(
     source_id: i64,
     root: &Path,
-    database: &Database,
+    database: &Mutex<Database>,
     cache_dir: &Path,
     canceled: Arc<AtomicBool>,
     mut on_progress: impl FnMut(ScanProgress),
@@ -94,9 +120,7 @@ pub fn scan(
         return Err(format!("Source folder is unavailable: {}", root.display()));
     }
 
-    database
-        .remove_appledouble_assets(source_id)
-        .map_err(|error| error.to_string())?;
+    with_database(database, |db| db.remove_appledouble_assets(source_id))?;
 
     let mut entries = Vec::new();
     let mut scan_complete = true;
@@ -150,9 +174,9 @@ pub fn scan(
             Err(_) => {
                 scan_complete = false;
                 inaccessible_entries += 1;
-                database
-                    .set_asset_availability(source_id, &relative, "inaccessible")
-                    .map_err(|error| error.to_string())?;
+                with_database(database, |db| {
+                    db.set_asset_availability(source_id, &relative, "inaccessible")
+                })?;
                 count += 1;
                 on_progress(ScanProgress {
                     source_id,
@@ -176,9 +200,9 @@ pub fn scan(
             Err(_) => {
                 scan_complete = false;
                 inaccessible_entries += 1;
-                database
-                    .set_asset_availability(source_id, &relative, "inaccessible")
-                    .map_err(|error| error.to_string())?;
+                with_database(database, |db| {
+                    db.set_asset_availability(source_id, &relative, "inaccessible")
+                })?;
                 count += 1;
                 on_progress(ScanProgress {
                     source_id,
@@ -192,9 +216,9 @@ pub fn scan(
         if fs::File::open(&path).is_err() {
             scan_complete = false;
             inaccessible_entries += 1;
-            database
-                .set_asset_availability(source_id, &relative, "inaccessible")
-                .map_err(|error| error.to_string())?;
+            with_database(database, |db| {
+                db.set_asset_availability(source_id, &relative, "inaccessible")
+            })?;
             count += 1;
             on_progress(ScanProgress {
                 source_id,
@@ -211,10 +235,10 @@ pub fn scan(
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
-        if !database
-            .needs_indexing(source_id, &relative, metadata.len() as i64, modified)
-            .map_err(|error| error.to_string())?
-        {
+        let needs_indexing = with_database(database, |db| {
+            db.needs_indexing(source_id, &relative, metadata.len() as i64, modified)
+        })?;
+        if !needs_indexing {
             count += 1;
             on_progress(ScanProgress {
                 source_id,
@@ -256,8 +280,8 @@ pub fn scan(
         } else {
             None
         };
-        database
-            .upsert_asset(
+        with_database(database, |db| {
+            db.upsert_asset(
                 source_id,
                 &relative,
                 path.file_name()
@@ -272,24 +296,24 @@ pub fn scan(
                 width,
                 height,
             )
-            .map_err(|error| error.to_string())?;
+        })?;
         let mut cache_ref = None;
         match thumbnail::generate(&path, cache_dir, 480) {
             Ok(thumbnail_path) => {
                 cache_ref = Some(thumbnail_path.to_string_lossy().to_string());
             }
-            Err(thumbnail::ThumbnailError::Corrupt(_)) => database
-                .set_asset_availability(source_id, &relative, "corrupt")
-                .map_err(|error| error.to_string())?,
-            Err(thumbnail::ThumbnailError::Unsupported) => database
-                .set_asset_availability(source_id, &relative, "unsupported")
-                .map_err(|error| error.to_string())?,
+            Err(thumbnail::ThumbnailError::Corrupt(_)) => with_database(database, |db| {
+                db.set_asset_availability(source_id, &relative, "corrupt")
+            })?,
+            Err(thumbnail::ThumbnailError::Unsupported) => with_database(database, |db| {
+                db.set_asset_availability(source_id, &relative, "unsupported")
+            })?,
             Err(thumbnail::ThumbnailError::Io(_)) => {}
         }
         if cache_ref.is_some() || duration.is_some() {
-            database
-                .set_asset_processing(source_id, &relative, duration, cache_ref.as_deref())
-                .map_err(|error| error.to_string())?;
+            with_database(database, |db| {
+                db.set_asset_processing(source_id, &relative, duration, cache_ref.as_deref())
+            })?;
         }
         count += 1;
         on_progress(ScanProgress {
@@ -300,13 +324,11 @@ pub fn scan(
         });
     }
     if scan_complete {
-        database
-            .mark_assets_missing_except(source_id, &seen_paths.into_iter().collect::<Vec<_>>())
-            .map_err(|error| error.to_string())?;
+        with_database(database, |db| {
+            db.mark_assets_missing_except(source_id, &seen_paths.into_iter().collect::<Vec<_>>())
+        })?;
     }
-    database
-        .rebuild_live_pairs()
-        .map_err(|error| error.to_string())?;
+    with_database(database, Database::rebuild_live_pairs)?;
     Ok(ScanOutcome {
         processed: count,
         complete: scan_complete,
@@ -337,7 +359,7 @@ mod tests {
             fs::write(root.join(format!("photo-{index}.txt")), b"not media").unwrap();
         }
         let db_path = std::env::temp_dir().join(format!("chrona-cancel-{unique}.db"));
-        let db = Database::open(db_path).unwrap();
+        let db = Mutex::new(Database::open(db_path).unwrap());
         let canceled = Arc::new(AtomicBool::new(true));
         let count = scan(1, &root, &db, &root.join("cache"), canceled, |_| {}).unwrap();
         assert_eq!(count.processed, 0);
@@ -356,24 +378,28 @@ mod tests {
             .unwrap();
         fs::write(source.join("._IMG_20261222.png"), b"resource-fork").unwrap();
 
-        let db = Database::open(root.join("chrona.db")).unwrap();
+        let db = Mutex::new(Database::open(root.join("chrona.db")).unwrap());
         let source_id = db
+            .lock()
+            .unwrap()
             .add_source("Photos", source.to_str().unwrap(), None)
             .unwrap();
-        db.upsert_asset(
-            source_id,
-            "._IMG_20261222.png",
-            "._IMG_20261222.png",
-            "png",
-            "image",
-            13,
-            100,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        db.lock()
+            .unwrap()
+            .upsert_asset(
+                source_id,
+                "._IMG_20261222.png",
+                "._IMG_20261222.png",
+                "png",
+                "image",
+                13,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
 
         let count = scan(
             source_id,
@@ -381,13 +407,13 @@ mod tests {
             &db,
             &cache,
             Arc::new(AtomicBool::new(false)),
-            |_| {},
+            |_| assert!(db.try_lock().is_ok()),
         )
         .unwrap();
 
         assert_eq!(count.processed, 1);
         assert!(count.complete);
-        let assets = db.list_assets(100, 0).unwrap();
+        let assets = db.lock().unwrap().list_assets(100, 0).unwrap();
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].file_name, "IMG_20261222.png");
         drop(db);
@@ -402,14 +428,18 @@ mod tests {
         image::RgbImage::from_pixel(24, 24, image::Rgb([40, 120, 200]))
             .save(source.join("new.png"))
             .unwrap();
-        let db = Database::open(root.join("chrona.db")).unwrap();
+        let db = Mutex::new(Database::open(root.join("chrona.db")).unwrap());
         let source_id = db
+            .lock()
+            .unwrap()
             .add_source("Photos", source.to_str().unwrap(), None)
             .unwrap();
-        db.upsert_asset(
-            source_id, "old.png", "old.png", "png", "image", 123, 100, None, None, None, None,
-        )
-        .unwrap();
+        db.lock()
+            .unwrap()
+            .upsert_asset(
+                source_id, "old.png", "old.png", "png", "image", 123, 100, None, None, None, None,
+            )
+            .unwrap();
 
         let outcome = scan(
             source_id,
@@ -423,7 +453,10 @@ mod tests {
 
         assert!(outcome.canceled);
         assert!(!outcome.complete);
-        assert_eq!(db.list_assets(100, 0).unwrap()[0].availability, "available");
+        assert_eq!(
+            db.lock().unwrap().list_assets(100, 0).unwrap()[0].availability,
+            "available"
+        );
         drop(db);
         let _ = fs::remove_dir_all(root);
     }
@@ -434,8 +467,10 @@ mod tests {
         let source = root.join("source");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("broken.png"), b"not a png").unwrap();
-        let db = Database::open(root.join("chrona.db")).unwrap();
+        let db = Mutex::new(Database::open(root.join("chrona.db")).unwrap());
         let source_id = db
+            .lock()
+            .unwrap()
             .add_source("Photos", source.to_str().unwrap(), None)
             .unwrap();
 
@@ -450,7 +485,7 @@ mod tests {
         .unwrap();
 
         assert!(outcome.complete);
-        let assets = db.list_assets(100, 0).unwrap();
+        let assets = db.lock().unwrap().list_assets(100, 0).unwrap();
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].availability, "corrupt");
         drop(db);

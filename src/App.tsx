@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -134,6 +134,7 @@ function App() {
   const [visibleDate, setVisibleDate] = useState('')
   const galleryRef = useRef<HTMLDivElement>(null)
   const galleryScrollTop = useRef(0)
+  const loadingMore = useRef(false)
   const scanSourceRef = useRef<(id: number) => Promise<void>>(async () => {})
   const [galleryWidth, setGalleryWidth] = useState(1000)
   const [selectedYear, setSelectedYear] = useState<string | null>(null)
@@ -386,19 +387,19 @@ function App() {
     }
   }
 
-  const mediaUrl = (asset: Asset) => {
+  const mediaUrl = useCallback((asset: Asset) => {
     const source = sourcesById[asset.source_id]
     if (!source) return ''
     const absolutePath = `${source.root_path}/${asset.relative_path}`
     return convertFileSrc(absolutePath)
-  }
+  }, [sourcesById])
 
-  const canReadOriginal = (asset: Asset) => {
+  const canReadOriginal = useCallback((asset: Asset) => {
     const sourceAvailability = sourcesById[asset.source_id]?.availability
     return (sourceAvailability === 'available' || sourceAvailability === 'partial')
       && asset.availability !== 'missing'
       && asset.availability !== 'inaccessible'
-  }
+  }, [sourcesById])
 
   const cachedPreviewUrl = (asset: Asset) =>
     asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : null
@@ -496,14 +497,24 @@ function App() {
     }, {})
   }, [visibleAssets, viewMode])
 
-  const loadMore = async () => {
-    if (assets.length >= assetTotal) return
-    const next = await invoke<Asset[]>('list_assets', {
-      limit: 500,
-      offset: assets.length,
-    })
-    setAssets((current) => [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))])
-  }
+  const loadMore = useCallback(async () => {
+    if (loadingMore.current || assets.length >= assetTotal) return
+    loadingMore.current = true
+    try {
+      const next = await invoke<Asset[]>('list_assets', {
+        limit: 500,
+        offset: assets.length,
+      })
+      setAssets((current) => {
+        const knownIds = new Set(current.map((item) => item.id))
+        return [...current, ...next.filter((item) => !knownIds.has(item.id))]
+      })
+    } catch (error) {
+      setSourceError(String(error))
+    } finally {
+      loadingMore.current = false
+    }
+  }, [assets.length, assetTotal])
 
   const columnCount = Math.max(2, Math.floor((galleryWidth - 16) / (thumbnailSize + 3)))
   const virtualRows = useMemo(() => {
@@ -565,9 +576,9 @@ function App() {
     }
     element.addEventListener('scroll', handleScroll, { passive: true })
     return () => element.removeEventListener('scroll', handleScroll)
-  }, [assets.length, assetTotal])
+  }, [assets.length, assetTotal, loadMore])
 
-  const navigateMedia = (direction: number) => {
+  const navigateMedia = useCallback((direction: number) => {
     if (!selected) return
     const index = assets.findIndex((asset) => asset.id === selected.id)
     const next = assets[index + direction]
@@ -576,7 +587,7 @@ function App() {
       setZoom(1)
       setPan({ x: 0, y: 0 })
     }
-  }
+  }, [assets, selected])
 
   const openMedia = (asset: Asset) => {
     if (galleryRef.current) galleryScrollTop.current = galleryRef.current.scrollTop
@@ -586,7 +597,7 @@ function App() {
     setPan({ x: 0, y: 0 })
   }
 
-  const closeMedia = () => {
+  const closeMedia = useCallback(() => {
     setSelected(null)
     setMetadataOpen(false)
     setLivePlayingId(null)
@@ -594,7 +605,7 @@ function App() {
     window.requestAnimationFrame(() => {
       if (galleryRef.current) galleryRef.current.scrollTop = galleryScrollTop.current
     })
-  }
+  }, [])
 
   useEffect(() => {
     if (!selected) return
@@ -605,7 +616,7 @@ function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [selected, assets])
+  }, [selected, assets, closeMedia, navigateMedia])
 
   useEffect(() => {
     if (!selected) return
@@ -617,7 +628,7 @@ function App() {
         image.src = mediaUrl(asset)
       }
     })
-  }, [selected, assets, sourcesById])
+  }, [selected, assets, canReadOriginal, mediaUrl])
 
   const revealOriginal = async () => {
     if (!selected || !canReadOriginal(selected)) return
