@@ -20,25 +20,50 @@ impl SourceAvailability {
 }
 
 pub fn volume_id(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
-
     #[cfg(unix)]
     {
+        let metadata = fs::metadata(path).ok()?;
         use std::os::unix::fs::MetadataExt;
         Some(format!("unix-dev:{:x}", metadata.dev()))
     }
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        metadata
-            .volume_serial_number()
-            .map(|serial| format!("windows-volume:{serial:08x}"))
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+        fs::metadata(path).ok()?;
+        let input: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut volume_path = [0u16; 260];
+        let volume_path_found = unsafe {
+            GetVolumePathNameW(
+                input.as_ptr(),
+                volume_path.as_mut_ptr(),
+                volume_path.len() as u32,
+            )
+        };
+        if volume_path_found == 0 {
+            return None;
+        }
+
+        let mut serial = 0u32;
+        let volume_info_found = unsafe {
+            GetVolumeInformationW(
+                volume_path.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut serial,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (volume_info_found != 0).then(|| format!("windows-volume:{serial:08x}"))
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = metadata;
         None
     }
 }

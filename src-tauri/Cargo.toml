@@ -36,3 +36,6 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 fs2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

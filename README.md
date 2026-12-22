@@ -181,4 +181,4 @@ npm ci
 npm run tauri -- build
 ```
 
-Tauri writes the platform bundle under `src-tauri/target/release/bundle`. The CI matrix currently builds the macOS Intel, Windows x64, and Ubuntu 22.04 packages. Build on an Apple Silicon Mac for a native Apple Silicon package; cross-architecture macOS packaging is not currently part of CI.
+Tauri writes the platform bundle under `src-tauri/target/release/bundle`. The CI matrix builds native Apple Silicon and Intel macOS packages, plus Windows x64 and Ubuntu 22.04 packages.
