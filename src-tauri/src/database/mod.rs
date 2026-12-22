@@ -43,7 +43,22 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_assets_source ON assets(source_id);
             "#,
         )?;
+        Self::migrate_asset_columns(&conn)?;
         Ok(Self { conn })
+    }
+
+    fn migrate_asset_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA table_info(assets)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !columns.iter().any(|column| column == "thumbnail_cache_ref") {
+            conn.execute("ALTER TABLE assets ADD COLUMN thumbnail_cache_ref TEXT", [])?;
+        }
+        if !columns.iter().any(|column| column == "duration_ms") {
+            conn.execute("ALTER TABLE assets ADD COLUMN duration_ms INTEGER", [])?;
+        }
+        Ok(())
     }
 
     pub fn list_sources(&self) -> Result<Vec<Source>, rusqlite::Error> {
@@ -106,11 +121,55 @@ impl Database {
         Ok(())
     }
 
+    pub fn needs_indexing(
+        &self,
+        source_id: i64,
+        relative_path: &str,
+        file_size: i64,
+        modified_at: i64,
+    ) -> Result<bool, rusqlite::Error> {
+        let existing = self.conn.query_row(
+            "SELECT file_size, modified_at FROM assets
+             WHERE source_id = ?1 AND relative_path = ?2",
+            params![source_id, relative_path],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        match existing {
+            Ok((size, modified)) => Ok(size != file_size || modified != modified_at),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_asset_processing(
+        &self,
+        source_id: i64,
+        relative_path: &str,
+        duration_ms: Option<i64>,
+        thumbnail_cache_ref: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE assets SET duration_ms = COALESCE(?1, duration_ms),
+                              thumbnail_cache_ref = COALESCE(?2, thumbnail_cache_ref)
+             WHERE source_id = ?3 AND relative_path = ?4",
+            params![duration_ms, thumbnail_cache_ref, source_id, relative_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_assets(&self) -> Result<i64, rusqlite::Error> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE availability != 'missing'",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     pub fn list_assets(&self, limit: i64, offset: i64) -> Result<Vec<Asset>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             r#"SELECT id, source_id, relative_path, file_name, extension, media_type,
                       file_size, modified_at, capture_date, capture_date_source,
-                      width, height, duration_ms, availability
+                      width, height, duration_ms, thumbnail_cache_ref, availability
                FROM assets
                WHERE availability != 'missing'
                ORDER BY COALESCE(capture_date, '0000') DESC, file_name
@@ -131,7 +190,8 @@ impl Database {
                 width: row.get(10)?,
                 height: row.get(11)?,
                 duration_ms: row.get(12)?,
-                availability: row.get(13)?,
+                thumbnail_cache_ref: row.get(13)?,
+                availability: row.get(14)?,
             })
         })?;
         rows.collect()

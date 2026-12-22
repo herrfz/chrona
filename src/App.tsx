@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Image as ImageIcon,
   Import,
@@ -36,6 +38,8 @@ type Asset = {
   file_size: number
   modified_at: number
   capture_date: string | null
+  duration_ms: number | null
+  thumbnail_cache_ref: string | null
   availability: string
 }
 
@@ -50,19 +54,36 @@ function App() {
   const [selected, setSelected] = useState<Asset | null>(null)
   const [thumbnailSize, setThumbnailSize] = useState(176)
   const [sourcesById, setSourcesById] = useState<Record<number, Source>>({})
+  const [scanProgress, setScanProgress] = useState<{ processed: number; discovered: number } | null>(null)
+  const [assetTotal, setAssetTotal] = useState(0)
+  const [visibleDate, setVisibleDate] = useState('')
+  const galleryRef = useRef<HTMLDivElement>(null)
+  const galleryScrollTop = useRef(0)
+  const [galleryWidth, setGalleryWidth] = useState(1000)
+  const [selectedYear, setSelectedYear] = useState<string | null>(null)
 
   const refresh = async () => {
-    const [nextSources, nextAssets] = await Promise.all([
+    const [nextSources, nextAssets, total] = await Promise.all([
       invoke<Source[]>('list_sources'),
       invoke<Asset[]>('list_assets', { limit: 500, offset: 0 }),
+      invoke<number>('count_assets'),
     ])
     setSources(nextSources)
     setAssets(nextAssets)
+    setAssetTotal(total)
     setSourcesById(Object.fromEntries(nextSources.map((source) => [source.id, source])))
   }
 
   useEffect(() => {
     void refresh()
+    let unlisten: (() => void) | undefined
+    void listen<{ processed: number; discovered: number; canceled: boolean }>('scan-progress', (event) => {
+      setScanProgress({ processed: event.payload.processed, discovered: event.payload.discovered })
+      if (event.payload.processed >= event.payload.discovered || event.payload.canceled) {
+        window.setTimeout(() => setScanProgress(null), 500)
+      }
+    }).then((stop) => { unlisten = stop })
+    return () => unlisten?.()
   }, [])
 
   const addSource = async () => {
@@ -80,8 +101,13 @@ function App() {
   }
 
   const scanSource = async (id: number) => {
+    setScanProgress({ processed: 0, discovered: 0 })
     await invoke<number>('scan_source', { id })
     await refresh()
+  }
+
+  const cancelScan = async () => {
+    await invoke('cancel_scan')
   }
 
   const mediaUrl = (asset: Asset) => {
@@ -91,20 +117,52 @@ function App() {
     return convertFileSrc(absolutePath)
   }
 
+  const thumbnailUrl = (asset: Asset) =>
+    asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : mediaUrl(asset)
+
   const dateLabel = (asset: Asset) =>
     asset.capture_date ? asset.capture_date.slice(0, 10) : 'Unknown date'
 
+  const formatDate = (value: string) => {
+    const date = new Date(`${value}T12:00:00`)
+    return Number.isNaN(date.getTime())
+      ? value
+      : new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' }).format(date)
+  }
+
+  const formatMonth = (value: string) => {
+    if (value === 'Unknown') return 'Unknown date'
+    const date = new Date(`${value}-01T12:00:00`)
+    return Number.isNaN(date.getTime())
+      ? value
+      : new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(date)
+  }
+
+  const visibleAssets = useMemo(() => {
+    let filtered = assets
+    if (sources.some((source) => source.name === section)) {
+      filtered = assets.filter((asset) => sourcesById[asset.source_id]?.name === section)
+    } else if (section !== 'Library') {
+      return []
+    }
+    if (viewMode === 'Months' && selectedYear) {
+      filtered = filtered.filter((asset) => asset.capture_date?.startsWith(selectedYear))
+    }
+    return filtered
+  }, [assets, section, sources, sourcesById, viewMode, selectedYear])
+
   const groupedAssets = useMemo(() => {
-    const visibleAssets =
-      section === 'Library'
-        ? assets
-        : sources.some((source) => source.name === section)
-          ? assets.filter((asset) => sourcesById[asset.source_id]?.name === section)
-          : []
     if (viewMode === 'Years') {
       return visibleAssets.reduce<Record<string, Asset[]>>((groups, asset) => {
         const year = asset.capture_date?.slice(0, 4) || 'Unknown'
         ;(groups[year] ||= []).push(asset)
+        return groups
+      }, {})
+    }
+    if (viewMode === 'All') {
+      return visibleAssets.reduce<Record<string, Asset[]>>((groups, asset) => {
+        const date = asset.capture_date?.slice(0, 10) || 'Unknown'
+        ;(groups[date] ||= []).push(asset)
         return groups
       }, {})
     }
@@ -113,7 +171,78 @@ function App() {
       ;(groups[month] ||= []).push(asset)
       return groups
     }, {})
-  }, [assets, viewMode, section, sources, sourcesById])
+  }, [visibleAssets, viewMode])
+
+  const loadMore = async () => {
+    if (assets.length >= assetTotal) return
+    const next = await invoke<Asset[]>('list_assets', {
+      limit: 500,
+      offset: assets.length,
+    })
+    setAssets((current) => [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))])
+  }
+
+  const columnCount = Math.max(2, Math.floor((galleryWidth - 16) / (thumbnailSize + 3)))
+  const virtualRows = useMemo(() => {
+    if (viewMode === 'Years') {
+      return Object.entries(groupedAssets).map(([year, items]) => ({
+        key: year,
+        label: year,
+        items,
+        kind: 'year' as const,
+      }))
+    }
+    return Object.entries(groupedAssets).map(([group, items]) => ({
+      key: group,
+      label: viewMode === 'All'
+        ? (group === 'Unknown' ? 'Unknown date' : formatDate(group))
+        : formatMonth(group),
+      items,
+      kind: 'media' as const,
+    }))
+  }, [groupedAssets, viewMode])
+
+  const rowHeight = (row: (typeof virtualRows)[number]) => {
+    if (row.kind === 'year') return 226
+    const gridRows = Math.max(1, Math.ceil(row.items.length / columnCount))
+    return 42 + gridRows * (thumbnailSize + 3)
+  }
+
+  const rowVirtualizer = useVirtualizer({
+    count: virtualRows.length,
+    getScrollElement: () => galleryRef.current,
+    estimateSize: (index) => rowHeight(virtualRows[index]),
+    overscan: 3,
+  })
+
+  useEffect(() => {
+    const element = galleryRef.current
+    if (!element) return
+    const updateWidth = () => setGalleryWidth(element.clientWidth)
+    updateWidth()
+    const observer = new ResizeObserver(updateWidth)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [section, viewMode])
+
+  useEffect(() => {
+    const items = rowVirtualizer.getVirtualItems()
+    const first = items[0]
+    if (first) setVisibleDate(virtualRows[first.index]?.label || '')
+  }, [rowVirtualizer, virtualRows])
+
+  useEffect(() => {
+    const element = galleryRef.current
+    if (!element) return
+    const handleScroll = () => {
+      galleryScrollTop.current = element.scrollTop
+      if (element.scrollHeight - element.scrollTop - element.clientHeight < 600) {
+        void loadMore()
+      }
+    }
+    element.addEventListener('scroll', handleScroll, { passive: true })
+    return () => element.removeEventListener('scroll', handleScroll)
+  }, [assets.length, assetTotal])
 
   const navigateMedia = (direction: number) => {
     if (!selected) return
@@ -122,10 +251,22 @@ function App() {
     if (next) setSelected(next)
   }
 
+  const openMedia = (asset: Asset) => {
+    if (galleryRef.current) galleryScrollTop.current = galleryRef.current.scrollTop
+    setSelected(asset)
+  }
+
+  const closeMedia = () => {
+    setSelected(null)
+    window.requestAnimationFrame(() => {
+      if (galleryRef.current) galleryRef.current.scrollTop = galleryScrollTop.current
+    })
+  }
+
   useEffect(() => {
     if (!selected) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelected(null)
+      if (event.key === 'Escape') closeMedia()
       if (event.key === 'ArrowLeft') navigateMedia(-1)
       if (event.key === 'ArrowRight') navigateMedia(1)
     }
@@ -168,7 +309,7 @@ function App() {
         <header className="topbar">
           <div>
             <h1>{section}</h1>
-            <span className="asset-count">{assets.length} items</span>
+            <span className="asset-count">{assetTotal || assets.length} items</span>
           </div>
           <div className="toolbar-actions">
             <button className="icon-button" title="Search"><Search size={17} /></button>
@@ -176,12 +317,29 @@ function App() {
           </div>
         </header>
 
+        {scanProgress && (
+          <div className="scan-progress">
+            <div>
+              <span>Scanning library</span>
+              <strong>{scanProgress.processed} / {scanProgress.discovered}</strong>
+            </div>
+            <progress
+              max={Math.max(scanProgress.discovered, 1)}
+              value={scanProgress.processed}
+            />
+            <button onClick={cancelScan}>Cancel</button>
+          </div>
+        )}
+
         {section === 'Library' && (
           <>
             <div className="gallery-toolbar">
               <div className="segmented">
                 {(['All', 'Months', 'Years'] as ViewMode[]).map((mode) => (
-                  <button key={mode} className={viewMode === mode ? 'active' : ''} onClick={() => setViewMode(mode)}>
+                  <button key={mode} className={viewMode === mode ? 'active' : ''} onClick={() => {
+                    setSelectedYear(null)
+                    setViewMode(mode)
+                  }}>
                     {mode}
                   </button>
                 ))}
@@ -207,30 +365,74 @@ function App() {
                 <button className="primary-button" onClick={addSource}><Plus size={16} /> Add Source</button>
               </div>
             ) : (
-              <div className="gallery-scroll">
-                {Object.entries(groupedAssets).map(([group, items]) => (
-                  <section className="gallery-section" key={group}>
-                    {viewMode !== 'All' && <h2>{group}</h2>}
-                    <div className="gallery-grid" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${thumbnailSize}px, 1fr))` }}>
-                      {items.map((asset) => (
-                        <button
-                          className="media-tile"
-                          key={asset.id}
-                          onDoubleClick={() => setSelected(asset)}
-                          onClick={() => setSelected(asset)}
-                          title={`${asset.file_name} · ${dateLabel(asset)}`}
-                        >
-                          {asset.media_type === 'video' ? (
-                            <video src={mediaUrl(asset)} muted preload="metadata" />
-                          ) : (
-                            <img src={mediaUrl(asset)} alt={asset.file_name} loading="lazy" />
-                          )}
-                          {asset.media_type === 'video' && <span className="video-badge"><Video size={12} /> Video</span>}
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                ))}
+              <div className="gallery-scroll" ref={galleryRef}>
+                {viewMode === 'All' && visibleDate && (
+                  <div className="date-overlay">{visibleDate}</div>
+                )}
+                <div
+                  className="virtual-gallery"
+                  style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}
+                >
+                  {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                    const row = virtualRows[virtualRow.index]
+                    return (
+                      <section
+                        className={row.kind === 'year' ? 'year-row' : 'gallery-section'}
+                        key={row.key}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          transform: `translateY(${virtualRow.start}px)`,
+                        }}
+                      >
+                        {row.kind === 'year' ? (
+                          <button
+                            className="year-card"
+                            onClick={() => {
+                              setSelectedYear(row.label)
+                              setViewMode('Months')
+                              window.requestAnimationFrame(() => galleryRef.current?.scrollTo({ top: 0 }))
+                            }}
+                            title={`Open ${row.label}`}
+                          >
+                            {row.items[0] && (
+                              <img src={thumbnailUrl(row.items[0])} alt="" loading="lazy" />
+                            )}
+                            <span>{row.label}</span>
+                            <small>{row.items.length} items</small>
+                          </button>
+                        ) : (
+                          <>
+                            {viewMode !== 'All' && <h2>{row.label}</h2>}
+                            <div
+                              className="gallery-grid"
+                              style={{
+                                gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                              }}
+                            >
+                              {row.items.map((asset) => (
+                                <button
+                                  className="media-tile"
+                                  key={asset.id}
+                                  onDoubleClick={() => openMedia(asset)}
+                                  onClick={() => openMedia(asset)}
+                                  title={`${asset.file_name} · ${dateLabel(asset)}`}
+                                >
+                                  <img src={thumbnailUrl(asset)} alt={asset.file_name} loading="lazy" />
+                                  {asset.media_type === 'video' && (
+                                    <span className="video-badge"><Video size={12} /> Video</span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </section>
+                    )
+                  })}
+                </div>
               </div>
             )}
           </>
@@ -268,7 +470,7 @@ function App() {
       {selected && (
         <div className="viewer" role="dialog" aria-modal="true">
           <div className="viewer-topbar">
-            <button className="icon-button" onClick={() => setSelected(null)}><X size={18} /></button>
+            <button className="icon-button" onClick={closeMedia}><X size={18} /></button>
             <div>
               <strong>{selected.file_name}</strong>
               <span>{dateLabel(selected)}</span>

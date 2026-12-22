@@ -24,5 +24,14 @@ pub struct Asset {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub duration_ms: Option<i64>,
+    pub thumbnail_cache_ref: Option<String>,
     pub availability: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub source_id: i64,
+    pub processed: usize,
+    pub discovered: usize,
+    pub canceled: bool,
 }

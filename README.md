@@ -73,3 +73,26 @@ npm run tauri -- build
 - Linux: install GTK3, WebKitGTK, AppIndicator, librsvg, and libappindicator development packages for your distribution.
 
 External HEIC and video decoding support is not yet implemented. HEIC images and unsupported codecs require OS-native or FFmpeg-based fallback processing in later phases.
+
+## Phase 2 features
+
+- Persistent thumbnail cache with cache references in SQLite
+- Image thumbnails generated with the Rust image decoder
+- HEIC and video thumbnail fallback through FFmpeg when available
+- FFprobe video duration extraction
+- EXIF, filename, and filesystem date fallback metadata
+- Incremental indexing based on file size and modification timestamp
+- Scan progress events and cancellation
+- Bounded, sequential thumbnail generation during scans
+
+## Phase 3 features
+
+- Windowed, virtualized gallery rendering with TanStack Virtual
+- Responsive square thumbnail grids
+- Adjustable thumbnail size
+- All-Photos date overlay based on the first visible date row
+- Month grouping by capture year and month
+- Year overview with representative thumbnails
+- Year-to-month navigation
+- Paginated asset loading from SQLite
+- Scroll position restoration when closing the media viewer

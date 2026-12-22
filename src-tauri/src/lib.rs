@@ -2,9 +2,14 @@ mod commands;
 mod database;
 mod domain;
 mod library;
+mod media;
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tauri::Manager;
+
+pub struct ScanState(pub Arc<AtomicBool>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -24,6 +29,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let database = database::Database::open(data_dir.join("chrona.db"))?;
             app.manage(database::DatabaseState(Mutex::new(database)));
+            app.manage(ScanState(Arc::new(AtomicBool::new(false))));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -31,7 +37,10 @@ pub fn run() {
             commands::add_source,
             commands::remove_source,
             commands::scan_source,
+            commands::cancel_scan,
+            commands::generate_thumbnail,
             commands::list_assets,
+            commands::count_assets,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
