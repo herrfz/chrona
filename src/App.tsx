@@ -23,6 +23,7 @@ import {
   ZoomIn,
   ZoomOut,
   FolderOpen,
+  Play,
 } from 'lucide-react'
 import './App.css'
 
@@ -49,7 +50,63 @@ type Asset = {
   height: number | null
   duration_ms: number | null
   thumbnail_cache_ref: string | null
+  live_video_relative: string | null
+  live_photo_hidden: boolean
   availability: string
+}
+
+type ImportDestination = {
+  id: number
+  name: string
+  root_path: string
+  folder_template: string
+  duplicate_policy: string
+  missing_date_policy: string
+}
+
+type ImportFile = {
+  source_relative_path: string
+  destination_relative_path: string
+  file_size: number
+  content_hash: string
+  duplicate: boolean
+}
+
+type ImportItem = {
+  id: string
+  file_name: string
+  media_type: string
+  capture_date: string
+  capture_date_source: string
+  uncertain_date: boolean
+  live_photo: boolean
+  status: string
+  files: ImportFile[]
+}
+
+type ImportPlan = {
+  plan_id: string
+  source_root: string
+  destination: ImportDestination
+  items: ImportItem[]
+  summary: {
+    photos: number
+    videos: number
+    live_photos: number
+    duplicates: number
+    uncertain_dates: number
+    conflicts: number
+    total_size: number
+    available_space: number | null
+  }
+}
+
+type ImportResult = {
+  imported: number
+  skipped: number
+  renamed: number
+  failed: string[]
+  canceled: boolean
 }
 
 type ViewMode = 'All' | 'Months' | 'Years'
@@ -75,16 +132,30 @@ function App() {
   const [metadataOpen, setMetadataOpen] = useState(false)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
+  const [livePlayingId, setLivePlayingId] = useState<number | null>(null)
+  const [livePinned, setLivePinned] = useState(false)
+  const [destinations, setDestinations] = useState<ImportDestination[]>([])
+  const [importSource, setImportSource] = useState('')
+  const [selectedDestinationId, setSelectedDestinationId] = useState<number | null>(null)
+  const [importPlan, setImportPlan] = useState<ImportPlan | null>(null)
+  const [selectedImportIds, setSelectedImportIds] = useState<string[]>([])
+  const [importResult, setImportResult] = useState<ImportResult | null>(null)
+  const [importError, setImportError] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
+  const [importProgress, setImportProgress] = useState<{ processed: number; total: number; current_file: string } | null>(null)
 
   const refresh = async () => {
-    const [nextSources, nextAssets, total] = await Promise.all([
+    const [nextSources, nextAssets, total, nextDestinations] = await Promise.all([
       invoke<Source[]>('list_sources'),
       invoke<Asset[]>('list_assets', { limit: 500, offset: 0 }),
       invoke<number>('count_assets'),
+      invoke<ImportDestination[]>('list_destinations'),
     ])
     setSources(nextSources)
     setAssets(nextAssets)
     setAssetTotal(total)
+    setDestinations(nextDestinations)
+    setSelectedDestinationId((current) => current ?? nextDestinations[0]?.id ?? null)
     setSourcesById(Object.fromEntries(nextSources.map((source) => [source.id, source])))
   }
 
@@ -97,6 +168,20 @@ function App() {
         window.setTimeout(() => setScanProgress(null), 500)
       }
     }).then((stop) => { unlisten = stop })
+    return () => unlisten?.()
+  }, [])
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined
+    void listen<{ processed: number; total: number; current_file: string; canceled: boolean }>(
+      'import-progress',
+      (event) => {
+        setImportProgress(event.payload)
+        if (event.payload.processed >= event.payload.total || event.payload.canceled) {
+          window.setTimeout(() => setImportProgress(null), 800)
+        }
+      },
+    ).then((stop) => { unlisten = stop })
     return () => unlisten?.()
   }, [])
 
@@ -124,6 +209,117 @@ function App() {
     await invoke('cancel_scan')
   }
 
+  const addDestination = async () => {
+    const selectedFolder = await open({ directory: true, multiple: false })
+    if (!selectedFolder) return
+    const rootPath = Array.isArray(selectedFolder) ? selectedFolder[0] : selectedFolder
+    const name = rootPath.split(/[\\/]/).filter(Boolean).pop() || 'Import Destination'
+    try {
+      const destination = await invoke<ImportDestination>('add_destination', { name, rootPath })
+      await refresh()
+      setSelectedDestinationId(destination.id)
+      setImportError('')
+    } catch (error) {
+      setImportError(String(error))
+    }
+  }
+
+  const chooseImportSource = async () => {
+    const selectedFolder = await open({ directory: true, multiple: false })
+    if (!selectedFolder) return
+    const path = Array.isArray(selectedFolder) ? selectedFolder[0] : selectedFolder
+    setImportSource(path)
+    setImportPlan(null)
+    setImportResult(null)
+    setImportError('')
+  }
+
+  const createImportPreview = async () => {
+    if (!importSource || !selectedDestinationId) return
+    setImportBusy(true)
+    setImportError('')
+    setImportResult(null)
+    try {
+      const plan = await invoke<ImportPlan>('plan_import', {
+        sourceRoot: importSource,
+        destinationId: selectedDestinationId,
+      })
+      setImportPlan(plan)
+      setSelectedImportIds(plan.items.filter((item) => item.status !== 'duplicate').map((item) => item.id))
+    } catch (error) {
+      setImportError(String(error))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const executeImport = async () => {
+    if (!importPlan || selectedImportIds.length === 0) return
+    setImportBusy(true)
+    setImportError('')
+    setImportProgress({ processed: 0, total: selectedImportIds.length, current_file: '' })
+    try {
+      const result = await invoke<ImportResult>('execute_import', {
+        planId: importPlan.plan_id,
+        selectedIds: selectedImportIds,
+      })
+      setImportResult(result)
+      if (result.imported > 0) {
+        const indexedDestination = sources.find((source) => source.root_path === importPlan.destination.root_path)
+        if (indexedDestination) {
+          await invoke('scan_source', { id: indexedDestination.id })
+          await refresh()
+        }
+      }
+    } catch (error) {
+      setImportError(String(error))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const cancelImport = async () => {
+    await invoke('cancel_import')
+  }
+
+  const saveDestinationTemplate = async (destination: ImportDestination) => {
+    try {
+      await invoke('update_destination_template', {
+        id: destination.id,
+        folderTemplate: destination.folder_template,
+      })
+      setImportPlan(null)
+    } catch (error) {
+      setImportError(String(error))
+      await refresh()
+    }
+  }
+
+  const saveDestinationPolicies = async (destination: ImportDestination) => {
+    try {
+      await invoke('update_destination_policies', {
+        id: destination.id,
+        duplicatePolicy: destination.duplicate_policy,
+        missingDatePolicy: destination.missing_date_policy,
+      })
+      setImportPlan(null)
+    } catch (error) {
+      setImportError(String(error))
+      await refresh()
+    }
+  }
+
+  const removeDestination = async (id: number) => {
+    try {
+      await invoke('remove_destination', { id })
+      if (selectedDestinationId === id) setSelectedDestinationId(null)
+      setImportPlan(null)
+      await refresh()
+    } catch (error) {
+      setImportError(String(error))
+    }
+  }
+
   const mediaUrl = (asset: Asset) => {
     const source = sourcesById[asset.source_id]
     if (!source) return ''
@@ -133,6 +329,13 @@ function App() {
 
   const thumbnailUrl = (asset: Asset) =>
     asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : mediaUrl(asset)
+
+  const liveVideoUrl = (asset: Asset) => {
+    if (!asset.live_video_relative) return ''
+    const source = sourcesById[asset.source_id]
+    if (!source) return ''
+    return convertFileSrc(`${source.root_path}/${asset.live_video_relative}`)
+  }
 
   const dateLabel = (asset: Asset) =>
     asset.capture_date ? asset.capture_date.slice(0, 10) : 'Unknown date'
@@ -280,6 +483,8 @@ function App() {
   const closeMedia = () => {
     setSelected(null)
     setMetadataOpen(false)
+    setLivePlayingId(null)
+    setLivePinned(false)
     window.requestAnimationFrame(() => {
       if (galleryRef.current) galleryRef.current.scrollTop = galleryScrollTop.current
     })
@@ -483,7 +688,35 @@ function App() {
                                   onClick={() => openMedia(asset)}
                                   title={`${asset.file_name} · ${dateLabel(asset)}`}
                                 >
-                                  <img src={thumbnailUrl(asset)} alt={asset.file_name} loading="lazy" />
+                                  {asset.live_video_relative && livePlayingId === asset.id ? (
+                                    <video
+                                      src={liveVideoUrl(asset)}
+                                      muted
+                                      autoPlay
+                                      loop
+                                      preload="metadata"
+                                      onError={() => setLivePlayingId(null)}
+                                    />
+                                  ) : (
+                                    <img src={thumbnailUrl(asset)} alt={asset.file_name} loading="lazy" />
+                                  )}
+                                  {asset.live_video_relative && (
+                                    <button
+                                      className="live-badge"
+                                      onClick={(event) => {
+                                        event.stopPropagation()
+                                        setLivePinned((value) => !value)
+                                        setLivePlayingId((current) => current === asset.id ? null : asset.id)
+                                      }}
+                                      onMouseEnter={() => setLivePlayingId(asset.id)}
+                                      onMouseLeave={() => {
+                                        if (!livePinned) setLivePlayingId(null)
+                                      }}
+                                      title="Play Live Photo"
+                                    >
+                                      <Play size={11} fill="currentColor" /> LIVE
+                                    </button>
+                                  )}
                                   {asset.media_type === 'video' && (
                                     <span className="video-badge">
                                       <Video size={12} />
@@ -505,10 +738,141 @@ function App() {
         )}
 
         {section === 'Import' && (
-          <div className="panel">
-            <h2>Import</h2>
-            <p>Preview and copy media into configured destinations.</p>
-            <button className="primary-button" onClick={addSource}><Import size={16} /> Choose source folder</button>
+          <div className="import-workspace">
+            <div className="import-setup">
+              <div>
+                <h2>Import media</h2>
+                <p>Choose a source and destination. Originals are copied without modification.</p>
+              </div>
+              <div className="import-form-row">
+                <button className="secondary-button" onClick={() => void chooseImportSource()}>
+                  <FolderOpen size={16} /> {importSource ? 'Change source folder' : 'Choose source folder'}
+                </button>
+                <span className="import-path" title={importSource}>{importSource || 'No source selected'}</span>
+              </div>
+              <div className="import-form-row">
+                <select
+                  value={selectedDestinationId ?? ''}
+                  onChange={(event) => {
+                    setSelectedDestinationId(event.target.value ? Number(event.target.value) : null)
+                    setImportPlan(null)
+                  }}
+                >
+                  <option value="">Select destination</option>
+                  {destinations.map((destination) => (
+                    <option value={destination.id} key={destination.id}>
+                      {destination.name} — {destination.root_path}
+                    </option>
+                  ))}
+                </select>
+                <button className="secondary-button" onClick={() => void addDestination()}>
+                  <Plus size={15} /> Add destination
+                </button>
+              </div>
+              {selectedDestinationId && destinations.find((destination) => destination.id === selectedDestinationId) && (
+                <div className="template-hint">
+                  Folder template:{' '}
+                  <code>{destinations.find((destination) => destination.id === selectedDestinationId)?.folder_template}</code>
+                  <span> Edit templates under Settings.</span>
+                </div>
+              )}
+              <button
+                className="primary-button"
+                disabled={!importSource || !selectedDestinationId || importBusy}
+                onClick={() => void createImportPreview()}
+              >
+                <Search size={15} /> {importBusy ? 'Preparing preview…' : 'Preview import'}
+              </button>
+            </div>
+            {importError && <div className="import-error">{importError}</div>}
+            {importProgress && (
+              <div className="import-progress">
+                <div>
+                  <span>{importProgress.current_file ? `Copying ${importProgress.current_file}` : 'Preparing copy…'}</span>
+                  <strong>{importProgress.processed} / {importProgress.total}</strong>
+                </div>
+                <progress max={Math.max(importProgress.total, 1)} value={importProgress.processed} />
+                <button onClick={() => void cancelImport()}>Cancel</button>
+              </div>
+            )}
+            {importPlan && (
+              <div className="import-preview">
+                <div className="import-summary">
+                  <div><strong>{importPlan.summary.photos}</strong><span>Photos</span></div>
+                  <div><strong>{importPlan.summary.videos}</strong><span>Videos</span></div>
+                  <div><strong>{importPlan.summary.live_photos}</strong><span>Live Photos</span></div>
+                  <div><strong>{importPlan.summary.duplicates}</strong><span>Duplicates</span></div>
+                  <div><strong>{importPlan.summary.uncertain_dates}</strong><span>Review dates</span></div>
+                  <div><strong>{formatFileSize(importPlan.summary.total_size)}</strong><span>To copy</span></div>
+                  <div>
+                    <strong>{importPlan.summary.available_space === null ? 'Unknown' : formatFileSize(importPlan.summary.available_space)}</strong>
+                    <span>Space available</span>
+                  </div>
+                </div>
+                <div className="preview-heading">
+                  <div>
+                    <h3>Preview paths</h3>
+                    <span>{selectedImportIds.length} of {importPlan.items.length} items selected</span>
+                  </div>
+                  <button
+                    className="text-button"
+                    onClick={() => setSelectedImportIds(
+                      selectedImportIds.length === importPlan.items.length
+                        ? []
+                        : importPlan.items.map((item) => item.id),
+                    )}
+                  >
+                    {selectedImportIds.length === importPlan.items.length ? 'Select none' : 'Select all'}
+                  </button>
+                </div>
+                <div className="import-items">
+                  {importPlan.items.map((item) => (
+                    <label className="import-item" key={item.id}>
+                      <input
+                        type="checkbox"
+                        checked={selectedImportIds.includes(item.id)}
+                        onChange={(event) => setSelectedImportIds((current) =>
+                          event.target.checked
+                            ? [...current, item.id]
+                            : current.filter((id) => id !== item.id),
+                        )}
+                      />
+                      <div className="import-item-main">
+                        <div className="import-item-title">
+                          <strong>{item.file_name}</strong>
+                          <span className={`status-badge ${item.status}`}>{item.status.replace('_', ' ')}</span>
+                          {item.live_photo && <span className="status-badge live">Live Photo</span>}
+                        </div>
+                        <small>{item.capture_date} · {item.capture_date_source}{item.uncertain_date ? ' · uncertain' : ''}</small>
+                        {item.files.map((file) => (
+                          <code className="import-target" key={file.source_relative_path}>
+                            {file.duplicate ? 'Already exists · ' : ''}{file.destination_relative_path}
+                          </code>
+                        ))}
+                      </div>
+                    </label>
+                  ))}
+                  {importPlan.items.length === 0 && <p className="no-import-items">No supported media files were found.</p>}
+                </div>
+                <div className="import-footer">
+                  <span>Review proposed names and uncertain dates before copying.</span>
+                  <button
+                    className="primary-button"
+                    disabled={selectedImportIds.length === 0 || importBusy}
+                    onClick={() => void executeImport()}
+                  >
+                    <Import size={15} /> {importBusy ? 'Copying…' : 'Import selected'}
+                  </button>
+                </div>
+              </div>
+            )}
+            {importResult && (
+              <div className="import-result">
+              <strong>{importResult.canceled ? 'Import canceled' : 'Import finished'}</strong>
+                <span>{importResult.imported} copied · {importResult.skipped} skipped · {importResult.renamed} renamed · {importResult.failed.length} failed</span>
+                {importResult.failed.map((failure) => <small key={failure}>{failure}</small>)}
+              </div>
+            )}
           </div>
         )}
 
@@ -529,6 +893,65 @@ function App() {
               </div>
             ))}
             <button className="primary-button" onClick={addSource}><Plus size={16} /> Add source folder</button>
+            <h2 className="destination-section-title">Import destinations</h2>
+            {destinations.length === 0 && <p>No import destinations configured.</p>}
+            {destinations.map((destination) => (
+              <div className="destination-row" key={destination.id}>
+                <div className="destination-location">
+                  <strong>{destination.name}</strong>
+                  <span>{destination.root_path}</span>
+                </div>
+                <label>
+                  <span>Folder template</span>
+                  <input
+                    value={destination.folder_template}
+                    onChange={(event) => {
+                      const folderTemplate = event.target.value
+                      setDestinations((current) => current.map((item) =>
+                        item.id === destination.id ? { ...item, folder_template: folderTemplate } : item,
+                      ))
+                    }}
+                    onBlur={() => void saveDestinationTemplate(destination)}
+                  />
+                </label>
+                <label>
+                  <span>Duplicate handling</span>
+                  <select
+                    value={destination.duplicate_policy}
+                    onChange={(event) => {
+                      const duplicatePolicy = event.target.value
+                      setDestinations((current) => current.map((item) =>
+                        item.id === destination.id ? { ...item, duplicate_policy: duplicatePolicy } : item,
+                      ))
+                      void saveDestinationPolicies({ ...destination, duplicate_policy: duplicatePolicy })
+                    }}
+                  >
+                    <option value="skip">Skip exact duplicates</option>
+                    <option value="copy">Import duplicates anyway</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Missing capture date</span>
+                  <select
+                    value={destination.missing_date_policy}
+                    onChange={(event) => {
+                      const missingDatePolicy = event.target.value
+                      setDestinations((current) => current.map((item) =>
+                        item.id === destination.id ? { ...item, missing_date_policy: missingDatePolicy } : item,
+                      ))
+                      void saveDestinationPolicies({ ...destination, missing_date_policy: missingDatePolicy })
+                    }}
+                  >
+                    <option value="filesystem">Use filesystem date</option>
+                    <option value="unknown">Place under Unknown</option>
+                  </select>
+                </label>
+                <button className="icon-button danger" title="Remove destination" onClick={() => void removeDestination(destination.id)}>
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            ))}
+            <button className="primary-button" onClick={() => void addDestination()}><Plus size={16} /> Add import destination</button>
           </div>
         )}
       </main>
@@ -582,6 +1005,22 @@ function App() {
               <button className="icon-button" title="Metadata" onClick={() => setMetadataOpen((value) => !value)}>
                 <Info size={17} />
               </button>
+              {selected.live_video_relative && (
+                <button
+                  className="icon-button live-viewer-button"
+                  title="Play Live Photo"
+                  onClick={() => {
+                    setLivePinned((value) => !value)
+                    setLivePlayingId((current) => current === selected.id ? null : selected.id)
+                  }}
+                  onMouseEnter={() => setLivePlayingId(selected.id)}
+                  onMouseLeave={() => {
+                    if (!livePinned) setLivePlayingId(null)
+                  }}
+                >
+                  <Play size={15} fill="currentColor" />
+                </button>
+              )}
               <button className="icon-button" title="Full screen" onClick={() => void toggleFullscreen()}>
                 <Maximize size={17} />
               </button>
@@ -610,7 +1049,21 @@ function App() {
                 onPointerUp={() => setDragStart(null)}
                 onPointerCancel={() => setDragStart(null)}
               >
-                {sourcesById[selected.source_id]?.availability === 'offline' ? (
+                {selected.live_video_relative && livePlayingId === selected.id ? (
+                  <video
+                    className="live-viewer-video"
+                    src={liveVideoUrl(selected)}
+                    autoPlay
+                    loop
+                    playsInline
+                    onLoadedData={(event) => {
+                      void event.currentTarget.play().catch((error: unknown) => {
+                        console.error('Live Photo audio playback failed:', error)
+                      })
+                    }}
+                    onError={() => setLivePlayingId(null)}
+                  />
+                ) : sourcesById[selected.source_id]?.availability === 'offline' ? (
                   <div className="offline-preview">
                     <img
                       src={thumbnailUrl(selected)}

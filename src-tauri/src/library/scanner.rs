@@ -1,21 +1,20 @@
 use crate::database::Database;
+use crate::domain::ScanProgress;
+use crate::media::is_appledouble_sidecar;
+use crate::media::thumbnail;
 use chrono::{DateTime, Local};
+use exif::{In, Reader, Tag};
+use regex::Regex;
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
-use exif::{In, Reader, Tag};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::process::Command;
-use crate::domain::ScanProgress;
-use crate::media::thumbnail;
-use regex::Regex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use walkdir::WalkDir;
 
 fn media_type(extension: &str) -> Option<&'static str> {
     match extension.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tif" | "tiff" | "gif" => {
-            Some("image")
-        }
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tif" | "tiff" | "gif" => Some("image"),
         "mp4" | "mov" | "m4v" => Some("video"),
         _ => None,
     }
@@ -59,7 +58,14 @@ fn image_dimensions(path: &Path) -> Option<(i64, i64)> {
 
 fn video_duration(path: &Path) -> Option<i64> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "json"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
+        ])
         .arg(path)
         .output()
         .ok()?;
@@ -67,7 +73,11 @@ fn video_duration(path: &Path) -> Option<i64> {
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let duration = json.pointer("/format/duration")?.as_str()?.parse::<f64>().ok()?;
+    let duration = json
+        .pointer("/format/duration")?
+        .as_str()?
+        .parse::<f64>()
+        .ok()?;
     Some((duration * 1000.0) as i64)
 }
 
@@ -83,11 +93,16 @@ pub fn scan(
         return Err(format!("Source folder is unavailable: {}", root.display()));
     }
 
+    database
+        .remove_appledouble_assets(source_id)
+        .map_err(|error| error.to_string())?;
+
     let entries: Vec<_> = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| !entry.path().is_dir())
+        .filter(|entry| !is_appledouble_sidecar(entry.path()))
         .collect();
     let discovered = entries.len();
     let mut count = 0usize;
@@ -145,10 +160,21 @@ pub fn scan(
             continue;
         }
         let (capture, capture_source, width, height) = capture_from_exif(&path)
-            .map(|(date, w, h)| (Some(date), Some("exif"), (w > 0).then_some(w), (h > 0).then_some(h)))
-            .or_else(|| filename_capture(&path).map(|date| (Some(date), Some("filename"), None, None)))
+            .map(|(date, w, h)| {
+                (
+                    Some(date),
+                    Some("exif"),
+                    (w > 0).then_some(w),
+                    (h > 0).then_some(h),
+                )
+            })
+            .or_else(|| {
+                filename_capture(&path).map(|date| (Some(date), Some("filename"), None, None))
+            })
             .unwrap_or_else(|| {
-                let modified = metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let modified = metadata
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 let fallback = DateTime::<Local>::from(modified)
                     .format("%Y-%m-%d %H:%M:%S")
                     .to_string();
@@ -156,14 +182,22 @@ pub fn scan(
             });
         let (width, height) = match (width, height) {
             (Some(width), Some(height)) if width > 0 && height > 0 => (Some(width), Some(height)),
-            _ => image_dimensions(&path).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None)),
+            _ => image_dimensions(&path)
+                .map(|(w, h)| (Some(w), Some(h)))
+                .unwrap_or((None, None)),
         };
-        let duration = if kind == "video" { video_duration(&path) } else { None };
+        let duration = if kind == "video" {
+            video_duration(&path)
+        } else {
+            None
+        };
         database
             .upsert_asset(
                 source_id,
                 &relative,
-                path.file_name().and_then(|value| value.to_str()).unwrap_or(""),
+                path.file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(""),
                 &extension,
                 kind,
                 metadata.len() as i64,
@@ -188,6 +222,9 @@ pub fn scan(
             canceled: false,
         });
     }
+    database
+        .rebuild_live_pairs()
+        .map_err(|error| error.to_string())?;
     Ok(count)
 }
 
@@ -215,16 +252,55 @@ mod tests {
         let db_path = std::env::temp_dir().join(format!("chrona-cancel-{unique}.db"));
         let db = Database::open(db_path).unwrap();
         let canceled = Arc::new(AtomicBool::new(true));
+        let count = scan(1, &root, &db, &root.join("cache"), canceled, |_| {}).unwrap();
+        assert_eq!(count, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_ignores_appledouble_files_and_removes_stale_index_entries() {
+        let root = std::env::temp_dir().join(format!("chrona-scan-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        let cache = root.join("cache");
+        fs::create_dir_all(&source).unwrap();
+        let photo_path = source.join("IMG_20261222.png");
+        image::RgbImage::from_pixel(24, 24, image::Rgb([40, 120, 200]))
+            .save(&photo_path)
+            .unwrap();
+        fs::write(source.join("._IMG_20261222.png"), b"resource-fork").unwrap();
+
+        let db = Database::open(root.join("chrona.db")).unwrap();
+        let source_id = db.add_source("Photos", source.to_str().unwrap()).unwrap();
+        db.upsert_asset(
+            source_id,
+            "._IMG_20261222.png",
+            "._IMG_20261222.png",
+            "png",
+            "image",
+            13,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
         let count = scan(
-            1,
-            &root,
+            source_id,
+            &source,
             &db,
-            &root.join("cache"),
-            canceled,
+            &cache,
+            Arc::new(AtomicBool::new(false)),
             |_| {},
         )
         .unwrap();
-        assert_eq!(count, 0);
+
+        assert_eq!(count, 1);
+        let assets = db.list_assets(100, 0).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].file_name, "IMG_20261222.png");
+        drop(db);
         let _ = fs::remove_dir_all(root);
     }
 }

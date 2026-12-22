@@ -1,15 +1,19 @@
 mod commands;
 mod database;
 mod domain;
+mod importer;
 mod library;
 mod media;
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
 
 pub struct ScanState(pub Arc<AtomicBool>);
+pub struct ImportState(pub Mutex<HashMap<String, domain::ImportPlan>>);
+pub struct ImportCancelState(pub Arc<AtomicBool>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -28,8 +32,11 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let database = database::Database::open(data_dir.join("chrona.db"))?;
+            database.rebuild_live_pairs()?;
             app.manage(database::DatabaseState(Mutex::new(database)));
             app.manage(ScanState(Arc::new(AtomicBool::new(false))));
+            app.manage(ImportState(Mutex::new(HashMap::new())));
+            app.manage(ImportCancelState(Arc::new(AtomicBool::new(false))));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -41,6 +48,14 @@ pub fn run() {
             commands::generate_thumbnail,
             commands::list_assets,
             commands::count_assets,
+            commands::list_destinations,
+            commands::add_destination,
+            commands::remove_destination,
+            commands::update_destination_template,
+            commands::update_destination_policies,
+            commands::plan_import,
+            commands::execute_import,
+            commands::cancel_import,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

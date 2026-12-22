@@ -73,6 +73,7 @@ npm run tauri -- build
 - Linux: install GTK3, WebKitGTK, AppIndicator, librsvg, and libappindicator development packages for your distribution.
 
 External HEIC and video decoding support is not yet implemented. HEIC images and unsupported codecs require OS-native or FFmpeg-based fallback processing in later phases.
+The importer copies original files without decoding or re-encoding them. FFprobe is optional for reading video creation dates; without it, the planner falls back to filename, folder, and filesystem dates.
 
 ## Phase 2 features
 
@@ -110,3 +111,30 @@ External HEIC and video decoding support is not yet implemented. HEIC images and
 - Adjacent image prefetching
 - Offline cached-preview fallback in the viewer
 - Video duration overlays in the gallery
+
+## Phase 5 features
+
+- Live Photo detection by exact base filename within the same directory
+- Ambiguous stem matches are excluded
+- Live Photo still and video stored as one logical gallery asset
+- Associated video removed from standalone gallery items
+- Live badge and LIVE label on paired stills
+- Hover playback and click-to-pin playback
+- Muted gallery and viewer Live Photo video playback
+- Simultaneous decoding limited to the one currently active Live Photo
+- Existing indexed sources are re-paired automatically at application startup
+- Pairing requires exactly one still and one video with the same base name in the same folder
+
+## Phase 6 features
+
+- Persistent named import destinations and configurable `{YYYY}`, `{MM}`, `{DD}`, `{YYYY-MM}`, `{YYYY-MM-DD}`, `{YYYY_MM}`, and `{YYYY_MM_DD}` folder templates
+- Native folder selection for import source and destinations
+- Preview of discovered photos, videos, Live Photos, duplicates, uncertain dates, conflicts, target paths, total copy size, and available destination space
+- Capture date priority: EXIF, video creation metadata (FFprobe), filename, source path, filesystem creation time, then modification time
+- macOS AppleDouble resource-fork sidecars (`._*`) are excluded from imports and library scans, including cleanup of previously indexed sidecars
+- Filename conflict suffixing and BLAKE3 duplicate detection
+- Original-file copies through temporary files with hash verification, timestamp preservation, and no-clobber persistence; filesystems that do not support atomic no-replace rename use an exclusive-create copy fallback
+- Live Photo groups copied together with coordinated destination naming
+- Selective import, progress, cancellation, safe retries, and result summary
+- Configurable exact-duplicate policy (skip or import with a unique name) and missing-date policy (filesystem date or Unknown folder)
+- Configured library destinations are rescanned after a successful import

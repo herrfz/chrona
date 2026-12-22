@@ -88,6 +88,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "fs2",
  "image",
  "kamadak-exif",
  "log",
@@ -100,7 +101,9 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-log",
  "tauri-plugin-opener",
+ "tempfile",
  "thiserror 2.0.21",
+ "uuid",
  "walkdir",
 ]
 
@@ -1276,6 +1279,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]

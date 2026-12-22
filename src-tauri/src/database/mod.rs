@@ -1,5 +1,6 @@
-use crate::domain::{Asset, Source};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::domain::{Asset, ImportDestination, Source};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub struct DatabaseState(pub Mutex<Database>);
@@ -37,14 +38,76 @@ impl Database {
                 height INTEGER,
                 duration_ms INTEGER,
                 availability TEXT NOT NULL DEFAULT 'available',
+                live_video_relative TEXT,
+                live_photo_hidden INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(source_id, relative_path)
+            );
+            CREATE TABLE IF NOT EXISTS import_destinations (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                folder_template TEXT NOT NULL DEFAULT '{YYYY}/{MM}/{DD}',
+                duplicate_policy TEXT NOT NULL DEFAULT 'skip',
+                missing_date_policy TEXT NOT NULL DEFAULT 'filesystem'
             );
             CREATE INDEX IF NOT EXISTS idx_assets_capture ON assets(capture_date DESC);
             CREATE INDEX IF NOT EXISTS idx_assets_source ON assets(source_id);
             "#,
         )?;
         Self::migrate_asset_columns(&conn)?;
+        Self::migrate_destination_columns(&conn)?;
         Ok(Self { conn })
+    }
+
+    pub fn rebuild_live_pairs(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE assets SET live_video_relative = NULL, live_photo_hidden = 0",
+            [],
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id, relative_path, media_type
+             FROM assets WHERE availability != 'missing'",
+        )?;
+        let indexed: Vec<(i64, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut image_paths: HashMap<(i64, String, String), Vec<String>> = HashMap::new();
+        let mut video_paths: HashMap<(i64, String, String), Vec<String>> = HashMap::new();
+
+        for (source_id, relative_path, kind) in indexed {
+            let path = std::path::Path::new(&relative_path);
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let parent = path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .to_string_lossy()
+                .replace('\\', "/");
+            let key = (source_id, parent, stem.to_ascii_lowercase());
+            let target = if kind == "image" {
+                &mut image_paths
+            } else if kind == "video" {
+                &mut video_paths
+            } else {
+                continue;
+            };
+            target.entry(key).or_default().push(relative_path);
+        }
+
+        let mut pair_count = 0;
+        for (key, images) in image_paths {
+            let Some(videos) = video_paths.get(&key) else {
+                continue;
+            };
+            if images.len() != 1 || videos.len() != 1 {
+                continue;
+            }
+            self.set_live_pair(key.0, &images[0], &videos[0])?;
+            pair_count += 1;
+        }
+        Ok(pair_count)
     }
 
     fn migrate_asset_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -57,6 +120,35 @@ impl Database {
         }
         if !columns.iter().any(|column| column == "duration_ms") {
             conn.execute("ALTER TABLE assets ADD COLUMN duration_ms INTEGER", [])?;
+        }
+        if !columns.iter().any(|column| column == "live_video_relative") {
+            conn.execute("ALTER TABLE assets ADD COLUMN live_video_relative TEXT", [])?;
+        }
+        if !columns.iter().any(|column| column == "live_photo_hidden") {
+            conn.execute(
+                "ALTER TABLE assets ADD COLUMN live_photo_hidden INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn migrate_destination_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA table_info(import_destinations)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !columns.iter().any(|column| column == "duplicate_policy") {
+            conn.execute(
+                "ALTER TABLE import_destinations ADD COLUMN duplicate_policy TEXT NOT NULL DEFAULT 'skip'",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|column| column == "missing_date_policy") {
+            conn.execute(
+                "ALTER TABLE import_destinations ADD COLUMN missing_date_policy TEXT NOT NULL DEFAULT 'filesystem'",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -77,6 +169,91 @@ impl Database {
         .collect()
     }
 
+    pub fn list_destinations(&self) -> Result<Vec<ImportDestination>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, root_path, folder_template, duplicate_policy, missing_date_policy
+             FROM import_destinations ORDER BY name",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(ImportDestination {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                root_path: row.get(2)?,
+                folder_template: row.get(3)?,
+                duplicate_policy: row.get(4)?,
+                missing_date_policy: row.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn add_destination(&self, name: &str, root_path: &str) -> Result<i64, rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO import_destinations(name, root_path)
+             VALUES (?1, ?2)
+             ON CONFLICT(root_path) DO UPDATE SET name = excluded.name",
+            params![name, root_path],
+        )?;
+        self.conn.query_row(
+            "SELECT id FROM import_destinations WHERE root_path = ?1",
+            params![root_path],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn destination(&self, id: i64) -> Result<Option<ImportDestination>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT id, name, root_path, folder_template, duplicate_policy, missing_date_policy
+                 FROM import_destinations WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(ImportDestination {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        root_path: row.get(2)?,
+                        folder_template: row.get(3)?,
+                        duplicate_policy: row.get(4)?,
+                        missing_date_policy: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn update_destination_template(
+        &self,
+        id: i64,
+        folder_template: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE import_destinations SET folder_template = ?1 WHERE id = ?2",
+            params![folder_template, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_destination_policies(
+        &self,
+        id: i64,
+        duplicate_policy: &str,
+        missing_date_policy: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE import_destinations
+             SET duplicate_policy = ?1, missing_date_policy = ?2
+             WHERE id = ?3",
+            params![duplicate_policy, missing_date_policy, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_destination(&self, id: i64) -> Result<(), rusqlite::Error> {
+        self.conn
+            .execute("DELETE FROM import_destinations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn add_source(&self, name: &str, root_path: &str) -> Result<i64, rusqlite::Error> {
         self.conn.execute(
             "INSERT INTO sources(name, root_path) VALUES (?1, ?2)
@@ -91,7 +268,16 @@ impl Database {
     }
 
     pub fn remove_source(&self, id: i64) -> Result<(), rusqlite::Error> {
-        self.conn.execute("DELETE FROM sources WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM sources WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn remove_appledouble_assets(&self, source_id: i64) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "DELETE FROM assets WHERE source_id = ?1 AND substr(file_name, 1, 2) = '._'",
+            params![source_id],
+        )?;
         Ok(())
     }
 
@@ -113,7 +299,11 @@ impl Database {
             .optional()
     }
 
-    pub fn set_source_availability(&self, id: i64, availability: &str) -> Result<(), rusqlite::Error> {
+    pub fn set_source_availability(
+        &self,
+        id: i64,
+        availability: &str,
+    ) -> Result<(), rusqlite::Error> {
         self.conn.execute(
             "UPDATE sources SET availability = ?1 WHERE id = ?2",
             params![availability, id],
@@ -157,9 +347,29 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_live_pair(
+        &self,
+        source_id: i64,
+        image_relative: &str,
+        video_relative: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE assets SET live_video_relative = ?1
+             WHERE source_id = ?2 AND relative_path = ?3",
+            params![video_relative, source_id, image_relative],
+        )?;
+        self.conn.execute(
+            "UPDATE assets SET live_photo_hidden = 1
+             WHERE source_id = ?1 AND relative_path = ?2",
+            params![source_id, video_relative],
+        )?;
+        Ok(())
+    }
+
     pub fn count_assets(&self) -> Result<i64, rusqlite::Error> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM assets WHERE availability != 'missing'",
+            "SELECT COUNT(*) FROM assets
+             WHERE availability != 'missing' AND live_photo_hidden = 0",
             [],
             |row| row.get(0),
         )
@@ -169,9 +379,10 @@ impl Database {
         let mut stmt = self.conn.prepare(
             r#"SELECT id, source_id, relative_path, file_name, extension, media_type,
                       file_size, modified_at, capture_date, capture_date_source,
-                      width, height, duration_ms, thumbnail_cache_ref, availability
+                      width, height, duration_ms, thumbnail_cache_ref,
+                      live_video_relative, live_photo_hidden, availability
                FROM assets
-               WHERE availability != 'missing'
+               WHERE availability != 'missing' AND live_photo_hidden = 0
                ORDER BY COALESCE(capture_date, '0000') DESC, file_name
                LIMIT ?1 OFFSET ?2"#,
         )?;
@@ -191,7 +402,9 @@ impl Database {
                 height: row.get(11)?,
                 duration_ms: row.get(12)?,
                 thumbnail_cache_ref: row.get(13)?,
-                availability: row.get(14)?,
+                live_video_relative: row.get(14)?,
+                live_photo_hidden: row.get::<_, i64>(15)? != 0,
+                availability: row.get(16)?,
             })
         })?;
         rows.collect()
@@ -281,5 +494,61 @@ mod tests {
 
         assert_eq!(db.list_sources().unwrap().len(), 1);
         assert_eq!(db.list_assets(100, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rebuilds_pairs_for_existing_indexed_assets_and_hides_video() {
+        let db = temp_database();
+        let id = db.add_source("Photos", "/tmp/photos").unwrap();
+        for (path, name, extension, kind) in [
+            ("2026/IMG_1234.HEIC", "IMG_1234.HEIC", "heic", "image"),
+            ("2026/IMG_1234.MOV", "IMG_1234.MOV", "mov", "video"),
+        ] {
+            db.upsert_asset(
+                id,
+                path,
+                name,
+                extension,
+                kind,
+                123,
+                100,
+                Some("2026-01-01 12:00:00"),
+                Some("exif"),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(db.rebuild_live_pairs().unwrap(), 1);
+        assert_eq!(db.count_assets().unwrap(), 1);
+        let assets = db.list_assets(100, 0).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(
+            assets[0].live_video_relative.as_deref(),
+            Some("2026/IMG_1234.MOV")
+        );
+
+        db.rebuild_live_pairs().unwrap();
+        assert_eq!(db.count_assets().unwrap(), 1);
+    }
+
+    #[test]
+    fn does_not_hide_ambiguous_matching_stills() {
+        let db = temp_database();
+        let id = db.add_source("Photos", "/tmp/photos").unwrap();
+        for (path, name, extension, kind) in [
+            ("IMG_1234.HEIC", "IMG_1234.HEIC", "heic", "image"),
+            ("IMG_1234.JPG", "IMG_1234.JPG", "jpg", "image"),
+            ("IMG_1234.MOV", "IMG_1234.MOV", "mov", "video"),
+        ] {
+            db.upsert_asset(
+                id, path, name, extension, kind, 123, 100, None, None, None, None,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(db.rebuild_live_pairs().unwrap(), 0);
+        assert_eq!(db.count_assets().unwrap(), 3);
     }
 }

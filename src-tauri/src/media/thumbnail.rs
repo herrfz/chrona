@@ -32,16 +32,17 @@ pub fn generate(source_path: &Path, cache_dir: &Path, size: u32) -> Result<PathB
         .to_ascii_lowercase();
     let temp = output.with_extension("tmp.jpg");
 
-    if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "gif") {
+    if matches!(
+        extension.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "gif"
+    ) {
         let image = image::ImageReader::open(source_path)
             .and_then(|reader| reader.with_guessed_format())
             .map_err(|error| error.to_string())?
             .decode()
             .map_err(|error| error.to_string())?;
         let thumbnail = image.thumbnail(size, size);
-        thumbnail
-            .save(&temp)
-            .map_err(|error| error.to_string())?;
+        thumbnail.save(&temp).map_err(|error| error.to_string())?;
     } else if ffmpeg_available() {
         let seek = if matches!(extension.as_str(), "mp4" | "mov" | "m4v") {
             vec!["-ss".to_string(), "00:00:01".to_string()]
@@ -49,9 +50,15 @@ pub fn generate(source_path: &Path, cache_dir: &Path, size: u32) -> Result<PathB
             Vec::new()
         };
         let mut command = Command::new("ffmpeg");
-        command.arg("-y").args(&seek).arg("-i").arg(source_path)
+        command
+            .arg("-y")
+            .args(&seek)
+            .arg("-i")
+            .arg(source_path)
             .args(["-frames:v", "1", "-vf"])
-            .arg(format!("scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"))
+            .arg(format!(
+                "scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"
+            ))
             .arg(&temp);
         let status = command.status().map_err(|error| error.to_string())?;
         if !status.success() {
