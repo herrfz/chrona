@@ -1,6 +1,7 @@
-use crate::database::DatabaseState;
+use crate::database::{Database, DatabaseState};
 use crate::domain::{
-    Asset, ImportDestination, ImportPlan, ImportProgress, ImportResult, ScanOutcome, Source,
+    Asset, ImportDestination, ImportPlan, ImportProgress, ImportResult, ScanOutcome, ScanPhase,
+    Source,
 };
 use crate::importer::{executor, planner};
 use crate::library::availability::{self, SourceAvailability};
@@ -9,9 +10,10 @@ use crate::media::thumbnail;
 use crate::{ImportCancelState, ImportState, LibraryOperationLock, ScanState};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::TryLockError;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[tauri::command]
@@ -162,29 +164,46 @@ pub fn remove_source(
 }
 
 #[tauri::command]
-pub fn scan_source(
+pub async fn scan_source(
     app: AppHandle,
     state: State<'_, DatabaseState>,
     scan_state: State<'_, ScanState>,
     operation_lock: State<'_, LibraryOperationLock>,
     id: i64,
 ) -> Result<ScanOutcome, String> {
-    let _operation_guard = operation_lock.0.try_lock().map_err(|error| match error {
+    let database = Arc::clone(&state.0);
+    let canceled = Arc::clone(&scan_state.0);
+    let operation_lock = Arc::clone(&operation_lock.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_source_blocking(app, database, canceled, operation_lock, id)
+    })
+    .await
+    .map_err(|error| format!("Scan task failed: {error}"))?
+}
+
+fn scan_source_blocking(
+    app: AppHandle,
+    database: Arc<Mutex<Database>>,
+    scan_state: Arc<std::sync::atomic::AtomicBool>,
+    operation_lock: Arc<Mutex<()>>,
+    id: i64,
+) -> Result<ScanOutcome, String> {
+    let _operation_guard = operation_lock.try_lock().map_err(|error| match error {
         TryLockError::Poisoned(_) => "Library operation lock is poisoned".to_string(),
         TryLockError::WouldBlock => {
             "Another library scan or source change is already in progress".to_string()
         }
     })?;
-    scan_state.0.store(false, Ordering::Relaxed);
+    scan_state.store(false, Ordering::Relaxed);
     let source = {
-        let db = state.0.lock().map_err(|_| "Database is locked")?;
+        let db = database.lock().map_err(|_| "Database is locked")?;
         db.source(id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "Source not found".to_string())?
     };
     let root = PathBuf::from(&source.root_path);
     let availability = availability::inspect_source(&root, source.volume_id.as_deref());
-    let db = state.0.lock().map_err(|_| "Database is locked")?;
+    let db = database.lock().map_err(|_| "Database is locked")?;
     let current = db
         .source(id)
         .map_err(|error| error.to_string())?
@@ -211,16 +230,27 @@ pub fn scan_source(
         .app_data_dir()
         .map_err(|error| error.to_string())?
         .join("thumbnails");
-    let canceled = scan_state.0.clone();
-    let outcome = scanner::scan(id, &root, &state.0, &cache_dir, canceled, |progress| {
-        let _ = app.emit("scan-progress", progress);
+    let mut last_progress_at = Instant::now();
+    let mut last_phase = None;
+    let outcome = scanner::scan(id, &root, &database, &cache_dir, scan_state, |progress| {
+        let now = Instant::now();
+        let completed = progress.canceled
+            || (progress.phase == ScanPhase::Indexing && progress.processed >= progress.discovered);
+        if last_phase != Some(progress.phase)
+            || completed
+            || now.duration_since(last_progress_at) >= Duration::from_millis(100)
+        {
+            let _ = app.emit("scan-progress", progress.clone());
+            last_progress_at = now;
+            last_phase = Some(progress.phase);
+        }
     })?;
     let source_availability = if outcome.complete || outcome.canceled {
         "available"
     } else {
         "partial"
     };
-    let db = state.0.lock().map_err(|_| "Database is locked")?;
+    let db = database.lock().map_err(|_| "Database is locked")?;
     db.set_source_availability(id, source_availability)
         .map_err(|error| error.to_string())?;
     Ok(outcome)

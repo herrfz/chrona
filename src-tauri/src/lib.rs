@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use tauri::Manager;
 
 pub struct ScanState(pub Arc<AtomicBool>);
-pub struct LibraryOperationLock(pub Mutex<()>);
+pub struct LibraryOperationLock(pub Arc<Mutex<()>>);
 pub struct ImportState(pub Mutex<HashMap<String, domain::ImportPlan>>);
 pub struct ImportCancelState(pub Arc<AtomicBool>);
 
@@ -81,9 +81,9 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let database = database::Database::open(data_dir.join("chrona.db"))?;
             database.rebuild_live_pairs()?;
-            app.manage(database::DatabaseState(Mutex::new(database)));
+            app.manage(database::DatabaseState(Arc::new(Mutex::new(database))));
             app.manage(ScanState(Arc::new(AtomicBool::new(false))));
-            app.manage(LibraryOperationLock(Mutex::new(())));
+            app.manage(LibraryOperationLock(Arc::new(Mutex::new(()))));
             app.manage(ImportState(Mutex::new(HashMap::new())));
             app.manage(ImportCancelState(Arc::new(AtomicBool::new(false))));
             Ok(())

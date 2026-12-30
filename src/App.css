@@ -188,11 +188,12 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
   font-weight: 650;
 }
 .segmented button.active { background: white; color: #1f1f24; box-shadow: 0 1px 4px rgba(0,0,0,.09); }
-.gallery-toolbar input { width: 88px; accent-color: #777780; }
+.thumbnail-size-control { display: flex; align-items: center; gap: 4px; }
 
 .gallery-scroll {
   height: calc(100vh - 68px);
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 60px 8px 24px;
 }
 .virtual-gallery { min-height: 100%; }
@@ -249,7 +250,8 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
   color: rgba(255,255,255,.86);
 }
 .gallery-section { padding-bottom: 18px; }
-.gallery-section h2 { margin: 18px 10px 10px; font-size: 18px; color: #313137; }
+.gallery-section.all-tiles { padding-bottom: 3px; }
+.gallery-section h2 { margin: 18px 10px 10px; font-size: 18px; line-height: 24px; color: #313137; }
 .gallery-grid {
   display: grid;
   gap: 3px;
@@ -259,10 +261,22 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
   position: relative;
   min-width: 0;
   aspect-ratio: 1;
+  transform-origin: top left;
+  animation-duration: 300ms;
+  animation-timing-function: cubic-bezier(.2, .75, .25, 1);
+  animation-fill-mode: both;
   padding: 0;
   overflow: hidden;
   border: 0;
   background: #e8e8ec;
+}
+@keyframes thumbnail-resize-0 {
+  from { transform: scale(var(--thumbnail-resize-scale, 1)); }
+  to { transform: scale(1); }
+}
+@keyframes thumbnail-resize-1 {
+  from { transform: scale(var(--thumbnail-resize-scale, 1)); }
+  to { transform: scale(1); }
 }
 .media-tile img, .media-tile video {
   width: 100%;
@@ -657,7 +671,6 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
   .sidebar nav button { justify-content: center; padding-inline: 0; }
   .collapse-button { display: none; }
   .gallery-toolbar { left: auto; right: 10px; transform: none; }
-  .gallery-toolbar input { display: none; }
   .segmented button { min-width: 58px; }
   .destination-row { grid-template-columns: minmax(0, 1fr) 34px; }
   .destination-row label { grid-column: 1 / -1; }

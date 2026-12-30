@@ -31,9 +31,17 @@ pub struct Asset {
     pub availability: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanPhase {
+    Discovering,
+    Indexing,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanProgress {
     pub source_id: i64,
+    pub phase: ScanPhase,
     pub processed: usize,
     pub discovered: usize,
     pub canceled: bool,

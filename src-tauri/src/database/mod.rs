@@ -1,9 +1,25 @@
 use crate::domain::{Asset, ImportDestination, Source};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-pub struct DatabaseState(pub Mutex<Database>);
+pub struct DatabaseState(pub Arc<Mutex<Database>>);
+
+pub struct ScannedAsset {
+    pub relative_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub media_type: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+    pub capture_date: Option<String>,
+    pub capture_date_source: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub thumbnail_cache_ref: Option<String>,
+    pub availability: String,
+}
 
 pub struct Database {
     conn: Connection,
@@ -381,18 +397,43 @@ impl Database {
             .collect()
     }
 
-    pub fn set_asset_availability(
+    pub fn source_asset_index(
         &self,
         source_id: i64,
-        relative_path: &str,
+    ) -> Result<HashMap<String, (i64, i64, String)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT relative_path, file_size, modified_at, availability
+             FROM assets WHERE source_id = ?1",
+        )?;
+        let entries = stmt.query_map(params![source_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get(1)?, row.get(2)?, row.get(3)?),
+            ))
+        })?;
+        entries.collect()
+    }
+
+    pub fn set_assets_availability(
+        &self,
+        source_id: i64,
+        relative_paths: &[String],
         availability: &str,
     ) -> Result<(), rusqlite::Error> {
-        self.conn.execute(
-            "UPDATE assets SET availability = ?1
-             WHERE source_id = ?2 AND relative_path = ?3",
-            params![availability, source_id, relative_path],
-        )?;
-        Ok(())
+        if relative_paths.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "UPDATE assets SET availability = ?1
+                 WHERE source_id = ?2 AND relative_path = ?3",
+            )?;
+            for relative_path in relative_paths {
+                statement.execute(params![availability, source_id, relative_path])?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn mark_assets_missing_except(
@@ -433,34 +474,6 @@ impl Database {
             params![source_id],
         )?;
         tx.commit()
-    }
-
-    pub fn needs_indexing(
-        &self,
-        source_id: i64,
-        relative_path: &str,
-        file_size: i64,
-        modified_at: i64,
-    ) -> Result<bool, rusqlite::Error> {
-        let existing = self.conn.query_row(
-            "SELECT file_size, modified_at, availability FROM assets
-             WHERE source_id = ?1 AND relative_path = ?2",
-            params![source_id, relative_path],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        );
-        match existing {
-            Ok((size, modified, availability)) => Ok(size != file_size
-                || modified != modified_at
-                || matches!(availability.as_str(), "missing" | "inaccessible")),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
-            Err(error) => Err(error),
-        }
     }
 
     pub fn set_asset_processing(
@@ -535,6 +548,7 @@ impl Database {
         rows.collect()
     }
 
+    #[cfg(test)]
     pub fn upsert_asset(
         &self,
         source_id: i64,
@@ -581,6 +595,58 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_scanned_assets(
+        &self,
+        source_id: i64,
+        assets: &[ScannedAsset],
+    ) -> Result<(), rusqlite::Error> {
+        if assets.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                r#"INSERT INTO assets(
+                       source_id, relative_path, file_name, extension, media_type,
+                       file_size, modified_at, capture_date, capture_date_source,
+                       width, height, duration_ms, thumbnail_cache_ref, availability
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                   ON CONFLICT(source_id, relative_path) DO UPDATE SET
+                       file_name=excluded.file_name,
+                       extension=excluded.extension,
+                       media_type=excluded.media_type,
+                       file_size=excluded.file_size,
+                       modified_at=excluded.modified_at,
+                       capture_date=COALESCE(excluded.capture_date, assets.capture_date),
+                       capture_date_source=COALESCE(excluded.capture_date_source, assets.capture_date_source),
+                       width=excluded.width,
+                       height=excluded.height,
+                       duration_ms=COALESCE(excluded.duration_ms, assets.duration_ms),
+                       thumbnail_cache_ref=COALESCE(excluded.thumbnail_cache_ref, assets.thumbnail_cache_ref),
+                       availability=excluded.availability"#,
+            )?;
+            for asset in assets {
+                statement.execute(params![
+                    source_id,
+                    asset.relative_path,
+                    asset.file_name,
+                    asset.extension,
+                    asset.media_type,
+                    asset.file_size,
+                    asset.modified_at,
+                    asset.capture_date,
+                    asset.capture_date_source,
+                    asset.width,
+                    asset.height,
+                    asset.duration_ms,
+                    asset.thumbnail_cache_ref,
+                    asset.availability,
+                ])?;
+            }
+        }
+        tx.commit()
     }
 }
 

@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -11,7 +20,6 @@ import {
   Plus,
   Search,
   Settings,
-  SlidersHorizontal,
   Trash2,
   Video,
   ChevronLeft,
@@ -119,6 +127,77 @@ type ImportResult = {
 
 type ViewMode = 'All' | 'Months' | 'Years'
 
+const ALL_VIEW_CHUNK_SIZE = 24
+const THUMBNAIL_SIZE_STEP = 10
+const MIN_THUMBNAIL_SIZE = 120
+const MAX_THUMBNAIL_SIZE = 260
+const THUMBNAIL_SIZE_STORAGE_KEY = 'chrona.thumbnail-size'
+const LEGACY_GALLERY_SCROLL_STORAGE_KEY = 'chrona.gallery-scroll-top'
+const GALLERY_SCROLL_STORAGE_KEYS: Record<ViewMode, string> = {
+  All: 'chrona.gallery-scroll-all',
+  Months: 'chrona.gallery-scroll-months',
+  Years: 'chrona.gallery-scroll-years',
+}
+const WINDOW_SIZE_STORAGE_KEY = 'chrona.window-size'
+
+function readStoredThumbnailSize() {
+  const stored = localStorage.getItem(THUMBNAIL_SIZE_STORAGE_KEY)
+  if (stored === null) return 176
+  const size = Number(stored)
+  return Number.isInteger(size) && size >= MIN_THUMBNAIL_SIZE && size <= MAX_THUMBNAIL_SIZE
+    ? size
+    : 176
+}
+
+function readStoredGalleryScrollTop(viewMode: ViewMode) {
+  const stored = localStorage.getItem(GALLERY_SCROLL_STORAGE_KEYS[viewMode])
+    ?? (viewMode === 'All' ? localStorage.getItem(LEGACY_GALLERY_SCROLL_STORAGE_KEY) : null)
+  if (stored === null) return 0
+  const scrollTop = Number(stored)
+  return Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : 0
+}
+
+function readStoredGalleryScrollPositions(): Record<ViewMode, number> {
+  return {
+    All: readStoredGalleryScrollTop('All'),
+    Months: readStoredGalleryScrollTop('Months'),
+    Years: readStoredGalleryScrollTop('Years'),
+  }
+}
+
+function persistGalleryScrollPositions(positions: Record<ViewMode, number>) {
+  for (const mode of ['All', 'Months', 'Years'] as const) {
+    localStorage.setItem(GALLERY_SCROLL_STORAGE_KEYS[mode], String(positions[mode]))
+  }
+}
+
+function readStoredWindowSize() {
+  const stored = localStorage.getItem(WINDOW_SIZE_STORAGE_KEY)
+  if (stored === null) return null
+  const [widthText, heightText, ...extra] = stored.split('x')
+  const width = Number(widthText)
+  const height = Number(heightText)
+  if (
+    extra.length > 0
+    || !Number.isInteger(width)
+    || !Number.isInteger(height)
+    || width < 400
+    || width > 10000
+    || height < 300
+    || height > 10000
+  ) {
+    return null
+  }
+  return { width, height }
+}
+
+function formatDate(value: string) {
+  const date = new Date(`${value}T12:00:00`)
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' }).format(date)
+}
+
 function App() {
   const [sources, setSources] = useState<Source[]>([])
   const [assets, setAssets] = useState<Asset[]>([])
@@ -126,14 +205,36 @@ function App() {
   const [section, setSection] = useState('Library')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [selected, setSelected] = useState<Asset | null>(null)
-  const [thumbnailSize, setThumbnailSize] = useState(176)
+  const [thumbnailSize, setThumbnailSize] = useState(readStoredThumbnailSize)
+  const [thumbnailResizeAnimation, setThumbnailResizeAnimation] = useState<{
+    id: number
+    scale: number
+  } | null>(null)
   const [sourcesById, setSourcesById] = useState<Record<number, Source>>({})
-  const [scanProgress, setScanProgress] = useState<{ processed: number; discovered: number } | null>(null)
+  const [scanProgress, setScanProgress] = useState<{
+    phase: 'discovering' | 'indexing'
+    processed: number
+    discovered: number
+  } | null>(null)
   const [sourceError, setSourceError] = useState('')
   const [assetTotal, setAssetTotal] = useState(0)
   const [visibleDate, setVisibleDate] = useState('')
   const galleryRef = useRef<HTMLDivElement>(null)
-  const galleryScrollTop = useRef(0)
+  const pendingThumbnailAnchor = useRef<
+    | { kind: 'row'; rowIndex: number; top: number }
+    | { kind: 'asset'; assetId: string; top: number }
+    | null
+  >(null)
+  const thumbnailResizeAnimationId = useRef(0)
+  const thumbnailResizeTimeout = useRef<number | null>(null)
+  const galleryScrollPositions = useRef(readStoredGalleryScrollPositions())
+  const galleryScrollTop = useRef(galleryScrollPositions.current.All)
+  const pendingGalleryScrollRestore = useRef<{ viewMode: ViewMode; top: number } | null>({
+    viewMode: 'All',
+    top: galleryScrollTop.current,
+  })
+  const scrollSaveTimeout = useRef<number | null>(null)
+  const galleryRestored = useRef(false)
   const loadingMore = useRef(false)
   const scanSourceRef = useRef<(id: number) => Promise<void>>(async () => {})
   const [galleryWidth, setGalleryWidth] = useState(1000)
@@ -160,6 +261,72 @@ function App() {
   const [importError, setImportError] = useState('')
   const [importBusy, setImportBusy] = useState(false)
   const [importProgress, setImportProgress] = useState<{ processed: number; total: number; current_file: string } | null>(null)
+
+  useEffect(() => {
+    localStorage.setItem(THUMBNAIL_SIZE_STORAGE_KEY, String(thumbnailSize))
+  }, [thumbnailSize])
+
+  useEffect(() => {
+    const appWindow = getCurrentWindow()
+    let unlisten: (() => void) | undefined
+    let resizeTimeout: number | null = null
+    let resizeGeneration = 0
+    let disposed = false
+
+    const persistWindowSize = async () => {
+      const generation = ++resizeGeneration
+      const [physicalSize, scaleFactor] = await Promise.all([
+        appWindow.innerSize(),
+        appWindow.scaleFactor(),
+      ])
+      if (generation !== resizeGeneration) return
+      const logicalSize = physicalSize.toLogical(scaleFactor)
+      localStorage.setItem(
+        WINDOW_SIZE_STORAGE_KEY,
+        `${Math.round(logicalSize.width)}x${Math.round(logicalSize.height)}`,
+      )
+    }
+
+    const initializeWindowSize = async () => {
+      const stopListening = await appWindow.onResized(() => {
+        resizeGeneration += 1
+        if (resizeTimeout !== null) window.clearTimeout(resizeTimeout)
+        resizeTimeout = window.setTimeout(() => {
+          resizeTimeout = null
+          void persistWindowSize().catch((error: unknown) => {
+            console.error('Unable to persist window size', error)
+          })
+        }, 250)
+      })
+      if (disposed) {
+        stopListening()
+        return
+      }
+      unlisten = stopListening
+      const storedSize = readStoredWindowSize()
+      if (storedSize) {
+        await appWindow.setSize(new LogicalSize(storedSize.width, storedSize.height))
+      }
+    }
+
+    void initializeWindowSize().catch((error: unknown) => {
+      console.error('Unable to initialize window size persistence', error)
+    })
+
+    return () => {
+      disposed = true
+      if (resizeTimeout !== null) window.clearTimeout(resizeTimeout)
+      unlisten?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    const persistScrollPosition = () => {
+      persistGalleryScrollPositions(galleryScrollPositions.current)
+    }
+    window.addEventListener('pagehide', persistScrollPosition)
+    return () => window.removeEventListener('pagehide', persistScrollPosition)
+  }, [])
 
   const refresh = async () => {
     const [nextSources, nextAssets, total, nextDestinations] = await Promise.all([
@@ -198,9 +365,22 @@ function App() {
   useEffect(() => {
     void refresh()
     let unlisten: (() => void) | undefined
-    void listen<{ processed: number; discovered: number; canceled: boolean }>('scan-progress', (event) => {
-      setScanProgress({ processed: event.payload.processed, discovered: event.payload.discovered })
-      if (event.payload.processed >= event.payload.discovered || event.payload.canceled) {
+    void listen<{
+      phase: 'discovering' | 'indexing'
+      processed: number
+      discovered: number
+      canceled: boolean
+    }>('scan-progress', (event) => {
+      setScanProgress({
+        phase: event.payload.phase,
+        processed: event.payload.processed,
+        discovered: event.payload.discovered,
+      })
+      if (
+        event.payload.canceled
+        || (event.payload.phase === 'indexing'
+          && event.payload.processed >= event.payload.discovered)
+      ) {
         window.setTimeout(() => setScanProgress(null), 500)
       }
     }).then((stop) => { unlisten = stop })
@@ -246,7 +426,7 @@ function App() {
   }
 
   const scanSource = async (id: number) => {
-    setScanProgress({ processed: 0, discovered: 0 })
+    setScanProgress({ phase: 'discovering', processed: 0, discovered: 0 })
     try {
       const outcome = await invoke<ScanOutcome>('scan_source', { id })
       setSourceError(
@@ -489,13 +669,6 @@ function App() {
   const dateLabel = (asset: Asset) =>
     asset.capture_date ? asset.capture_date.slice(0, 10) : 'Unknown date'
 
-  const formatDate = (value: string) => {
-    const date = new Date(`${value}T12:00:00`)
-    return Number.isNaN(date.getTime())
-      ? value
-      : new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' }).format(date)
-  }
-
   const formatMonth = (value: string) => {
     if (value === 'Unknown') return 'Unknown date'
     const date = new Date(`${value}-01T12:00:00`)
@@ -525,13 +698,7 @@ function App() {
         return groups
       }, {})
     }
-    if (viewMode === 'All') {
-      return visibleAssets.reduce<Record<string, Asset[]>>((groups, asset) => {
-        const date = asset.capture_date?.slice(0, 10) || 'Unknown'
-        ;(groups[date] ||= []).push(asset)
-        return groups
-      }, {})
-    }
+    if (viewMode === 'All') return {}
     return visibleAssets.reduce<Record<string, Asset[]>>((groups, asset) => {
       const month = asset.capture_date?.slice(0, 7) || 'Unknown'
       ;(groups[month] ||= []).push(asset)
@@ -558,8 +725,29 @@ function App() {
     }
   }, [assets.length, assetTotal])
 
-  const columnCount = Math.max(2, Math.floor((galleryWidth - 16) / (thumbnailSize + 3)))
+  const availableWidth = Math.max(0, galleryWidth - 16)
+  const columnCount = Math.max(1, Math.floor((availableWidth + 3) / (thumbnailSize + 3)))
+  const tileSize = Math.min(thumbnailSize, availableWidth)
+  const thumbnailAnimationStyle: CSSProperties | undefined = thumbnailResizeAnimation
+    ? {
+        '--thumbnail-resize-scale': thumbnailResizeAnimation.scale,
+        animationName: `thumbnail-resize-${thumbnailResizeAnimation.id % 2}`,
+        willChange: 'transform',
+      } as CSSProperties
+    : undefined
   const virtualRows = useMemo(() => {
+    if (viewMode === 'All') {
+      const rows = []
+      for (let start = 0; start < visibleAssets.length; start += ALL_VIEW_CHUNK_SIZE) {
+        rows.push({
+          key: `all-${start}`,
+          label: '',
+          items: visibleAssets.slice(start, start + ALL_VIEW_CHUNK_SIZE),
+          kind: 'media' as const,
+        })
+      }
+      return rows
+    }
     if (viewMode === 'Years') {
       return Object.entries(groupedAssets).map(([year, items]) => ({
         key: year,
@@ -570,64 +758,180 @@ function App() {
     }
     return Object.entries(groupedAssets).map(([group, items]) => ({
       key: group,
-      label: viewMode === 'All'
-        ? (group === 'Unknown' ? 'Unknown date' : formatDate(group))
-        : formatMonth(group),
+      label: formatMonth(group),
       items,
       kind: 'media' as const,
     }))
-  }, [groupedAssets, viewMode])
+  }, [groupedAssets, viewMode, visibleAssets])
 
   const rowHeight = (row: (typeof virtualRows)[number]) => {
     if (row.kind === 'year') return 226
     const gridRows = Math.max(1, Math.ceil(row.items.length / columnCount))
-    const availableWidth = Math.max(0, galleryWidth - 16)
-    const tileSize = columnCount > 0
-      ? (availableWidth - (columnCount - 1) * 3) / columnCount
-      : thumbnailSize
     const headerHeight = viewMode === 'Months' ? 52 : 0
     const gridHeight = gridRows * tileSize + Math.max(0, gridRows - 1) * 3
-    return headerHeight + gridHeight + 18
+    const sectionSpacing = viewMode === 'All' ? 3 : 18
+    return headerHeight + gridHeight + sectionSpacing
   }
 
   const rowVirtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => galleryRef.current,
+    getItemKey: (index) => virtualRows[index]?.key ?? index,
     estimateSize: (index) => rowHeight(virtualRows[index]),
-    overscan: 3,
+    overscan: 2,
   })
 
-  useEffect(() => {
-    rowVirtualizer.measure()
-  }, [thumbnailSize, galleryWidth, viewMode, virtualRows, rowVirtualizer])
+  useLayoutEffect(() => {
+    rowVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
+      thumbnailResizeAnimation === null
+      && instance.scrollDirection !== 'backward'
+      && item.start + item.size <= (instance.scrollOffset ?? 0)
+  }, [rowVirtualizer, thumbnailResizeAnimation])
 
-  useEffect(() => {
+  const switchViewMode = (nextMode: ViewMode, scrollTop?: number) => {
+    if (nextMode === viewMode && scrollTop === undefined) return
+    const gallery = galleryRef.current
+    if (gallery && galleryRestored.current && pendingGalleryScrollRestore.current === null) {
+      galleryScrollPositions.current[viewMode] = gallery.scrollTop
+      galleryScrollTop.current = gallery.scrollTop
+      persistGalleryScrollPositions(galleryScrollPositions.current)
+    }
+    pendingGalleryScrollRestore.current = {
+      viewMode: nextMode,
+      top: scrollTop ?? galleryScrollPositions.current[nextMode],
+    }
+    setViewMode(nextMode)
+  }
+
+  const resizeThumbnails = (direction: -1 | 1) => {
+    const nextSize = Math.max(
+      MIN_THUMBNAIL_SIZE,
+      Math.min(MAX_THUMBNAIL_SIZE, thumbnailSize + direction * THUMBNAIL_SIZE_STEP),
+    )
+    if (nextSize === thumbnailSize) return
+
+    const gallery = galleryRef.current
+    if (gallery) {
+      const viewport = gallery.getBoundingClientRect()
+      const anchor = Array.from(gallery.querySelectorAll<HTMLElement>('.media-tile'))
+        .map((tile) => ({ tile, rect: tile.getBoundingClientRect() }))
+        .filter(({ rect }) => rect.bottom > viewport.top && rect.top < viewport.bottom)
+        .sort((left, right) => left.rect.top - right.rect.top || left.rect.left - right.rect.left)[0]
+      if (viewMode === 'Months' && anchor?.tile.dataset.assetId) {
+        pendingThumbnailAnchor.current = {
+          kind: 'asset',
+          assetId: anchor.tile.dataset.assetId,
+          top: anchor.rect.top,
+        }
+      } else {
+        const row = anchor?.tile.closest<HTMLElement>('[data-index]')
+        const rowIndex = Number(row?.dataset.index)
+        if (anchor && row && Number.isInteger(rowIndex)) {
+          pendingThumbnailAnchor.current = {
+            kind: 'row',
+            rowIndex,
+            top: row.getBoundingClientRect().top,
+          }
+        }
+      }
+    }
+
+    const nextTileSize = Math.min(nextSize, availableWidth)
+    if (tileSize > 0 && nextTileSize > 0 && tileSize !== nextTileSize) {
+      const id = ++thumbnailResizeAnimationId.current
+      setThumbnailResizeAnimation({ id, scale: tileSize / nextTileSize })
+      if (thumbnailResizeTimeout.current !== null) {
+        window.clearTimeout(thumbnailResizeTimeout.current)
+      }
+      thumbnailResizeTimeout.current = window.setTimeout(() => {
+        setThumbnailResizeAnimation(null)
+        thumbnailResizeTimeout.current = null
+      }, 320)
+    }
+    setThumbnailSize(nextSize)
+  }
+
+  useLayoutEffect(() => {
+    const anchor = pendingThumbnailAnchor.current
+    const gallery = galleryRef.current
+    if (!anchor || !gallery) return
+    pendingThumbnailAnchor.current = null
+    const frame = window.requestAnimationFrame(() => {
+      const element = anchor.kind === 'row'
+        ? gallery.querySelector<HTMLElement>(`[data-index="${anchor.rowIndex}"]`)
+        : gallery.querySelector<HTMLElement>(`.media-tile[data-asset-id="${anchor.assetId}"]`)
+      if (!element) return
+      gallery.scrollTop += element.getBoundingClientRect().top - anchor.top
+      galleryScrollTop.current = gallery.scrollTop
+      galleryScrollPositions.current[viewMode] = gallery.scrollTop
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [thumbnailSize, viewMode])
+
+  const hasAssets = assets.length > 0
+
+  useLayoutEffect(() => {
     const element = galleryRef.current
     if (!element) return
-    const updateWidth = () => setGalleryWidth(element.clientWidth)
+    const updateWidth = () => {
+      const width = element.clientWidth
+      setGalleryWidth((current) => current === width ? current : width)
+    }
     updateWidth()
     const observer = new ResizeObserver(updateWidth)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [section, viewMode])
+  }, [section, viewMode, hasAssets])
 
-  useEffect(() => {
-    const items = rowVirtualizer.getVirtualItems()
-    const first = items[0]
-    if (first) setVisibleDate(virtualRows[first.index]?.label || '')
-  }, [rowVirtualizer, virtualRows])
+  useLayoutEffect(() => {
+    const pendingRestore = pendingGalleryScrollRestore.current
+    if (
+      !pendingRestore
+      || pendingRestore.viewMode !== viewMode
+      || section !== 'Library'
+      || !hasAssets
+    ) return
+    const element = galleryRef.current
+    if (!element) return
+    const maxScrollTop = Math.max(0, element.scrollHeight - element.clientHeight)
+    if (pendingRestore.top > maxScrollTop + 1 && assets.length < assetTotal) {
+      element.scrollTop = maxScrollTop
+      void loadMore()
+      return
+    }
+    galleryRestored.current = true
+    pendingGalleryScrollRestore.current = null
+    element.scrollTop = Math.min(pendingRestore.top, maxScrollTop)
+    galleryScrollTop.current = element.scrollTop
+    galleryScrollPositions.current[viewMode] = element.scrollTop
+    persistGalleryScrollPositions(galleryScrollPositions.current)
+  }, [assetTotal, assets.length, hasAssets, loadMore, section, viewMode, virtualRows])
 
   useEffect(() => {
     const element = galleryRef.current
     if (!element) return
     const handleScroll = () => {
-      galleryScrollTop.current = element.scrollTop
+      if (galleryRestored.current && pendingGalleryScrollRestore.current === null) {
+        galleryScrollTop.current = element.scrollTop
+        galleryScrollPositions.current[viewMode] = element.scrollTop
+        if (scrollSaveTimeout.current !== null) {
+          window.clearTimeout(scrollSaveTimeout.current)
+        }
+        scrollSaveTimeout.current = window.setTimeout(() => {
+          persistGalleryScrollPositions(galleryScrollPositions.current)
+          scrollSaveTimeout.current = null
+        }, 200)
+      }
       if (viewMode === 'All') {
-        const threshold = element.scrollTop + 60
-        const items = rowVirtualizer.getVirtualItems()
-        const current = items.find((item) => item.start <= threshold && item.end > threshold)
-          ?? items.find((item) => item.end > threshold)
-        if (current) setVisibleDate(virtualRows[current.index]?.label || '')
+        const threshold = element.getBoundingClientRect().top + 72
+        const currentTile = Array.from(element.querySelectorAll<HTMLElement>('.media-tile'))
+          .map((tile) => ({ tile, rect: tile.getBoundingClientRect() }))
+          .filter(({ rect }) => rect.bottom > threshold)
+          .sort((left, right) => left.rect.top - right.rect.top || left.rect.left - right.rect.left)[0]
+        if (currentTile) {
+          const date = currentTile.tile.dataset.captureDate || 'Unknown'
+          setVisibleDate(date === 'Unknown' ? 'Unknown date' : formatDate(date))
+        }
       }
       if (element.scrollHeight - element.scrollTop - element.clientHeight < 600) {
         void loadMore()
@@ -636,7 +940,7 @@ function App() {
     element.addEventListener('scroll', handleScroll, { passive: true })
     handleScroll()
     return () => element.removeEventListener('scroll', handleScroll)
-  }, [assets.length, assetTotal, loadMore, rowVirtualizer, virtualRows, viewMode])
+  }, [assets.length, assetTotal, loadMore, thumbnailSize, galleryWidth, viewMode])
 
   const navigateMedia = useCallback((direction: number) => {
     if (!selected) return
@@ -651,7 +955,11 @@ function App() {
   }, [assets, selected])
 
   const openMedia = (asset: Asset) => {
-    if (galleryRef.current) galleryScrollTop.current = galleryRef.current.scrollTop
+    if (galleryRef.current) {
+      galleryScrollTop.current = galleryRef.current.scrollTop
+      galleryScrollPositions.current[viewMode] = galleryScrollTop.current
+      persistGalleryScrollPositions(galleryScrollPositions.current)
+    }
     setSelected(asset)
     setZoom(1)
     setZoomMode('fit')
@@ -767,13 +1075,18 @@ function App() {
         {scanProgress && (
           <div className="scan-progress">
             <div>
-              <span>Scanning library</span>
-              <strong>{scanProgress.processed} / {scanProgress.discovered}</strong>
+              <span>
+                {scanProgress.phase === 'discovering'
+                  ? `Discovering media · ${scanProgress.discovered} found`
+                  : 'Indexing media'}
+              </span>
+              {scanProgress.phase === 'indexing' && (
+                <strong>{scanProgress.processed} / {scanProgress.discovered}</strong>
+              )}
             </div>
-            <progress
-              max={Math.max(scanProgress.discovered, 1)}
-              value={scanProgress.processed}
-            />
+            {scanProgress.phase === 'discovering'
+              ? <progress />
+              : <progress max={Math.max(scanProgress.discovered, 1)} value={scanProgress.processed} />}
             <button onClick={cancelScan}>Cancel</button>
           </div>
         )}
@@ -791,23 +1104,32 @@ function App() {
                 {(['All', 'Months', 'Years'] as ViewMode[]).map((mode) => (
                   <button key={mode} className={viewMode === mode ? 'active' : ''} onClick={() => {
                     setSelectedYear(null)
-                    setViewMode(mode)
+                    switchViewMode(mode)
                   }}>
                     {mode}
                   </button>
                 ))}
               </div>
-              <button className="icon-button" title="Thumbnail size">
-                <SlidersHorizontal size={16} />
-              </button>
-              <input
-                aria-label="Thumbnail size"
-                type="range"
-                min="120"
-                max="260"
-                value={thumbnailSize}
-                onChange={(event) => setThumbnailSize(Number(event.target.value))}
-              />
+              <div className="thumbnail-size-control" aria-label="Thumbnail size">
+                <button
+                  className="icon-button"
+                  title="Decrease thumbnail size"
+                  aria-label="Decrease thumbnail size"
+                  disabled={thumbnailSize <= MIN_THUMBNAIL_SIZE}
+                  onClick={() => resizeThumbnails(-1)}
+                >
+                  <ZoomOut size={16} />
+                </button>
+                <button
+                  className="icon-button"
+                  title="Increase thumbnail size"
+                  aria-label="Increase thumbnail size"
+                  disabled={thumbnailSize >= MAX_THUMBNAIL_SIZE}
+                  onClick={() => resizeThumbnails(1)}
+                >
+                  <ZoomIn size={16} />
+                </button>
+              </div>
             </div>
 
             {assets.length === 0 ? (
@@ -832,7 +1154,13 @@ function App() {
                       <section
                         ref={rowVirtualizer.measureElement}
                         data-index={virtualRow.index}
-                        className={row.kind === 'year' ? 'year-row' : 'gallery-section'}
+                        className={
+                          row.kind === 'year'
+                            ? 'year-row'
+                            : viewMode === 'All'
+                              ? 'gallery-section all-tiles'
+                              : 'gallery-section'
+                        }
                         key={row.key}
                         style={{
                           position: 'absolute',
@@ -847,8 +1175,7 @@ function App() {
                             className="year-card"
                             onClick={() => {
                               setSelectedYear(row.label)
-                              setViewMode('Months')
-                              window.requestAnimationFrame(() => galleryRef.current?.scrollTo({ top: 0 }))
+                              switchViewMode('Months', 0)
                             }}
                             title={`Open ${row.label}`}
                           >
@@ -866,13 +1193,16 @@ function App() {
                             <div
                               className="gallery-grid"
                               style={{
-                                gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                                gridTemplateColumns: `repeat(${columnCount}, ${tileSize}px)`,
                               }}
                             >
                               {row.items.map((asset) => (
                                 <button
                                   className="media-tile"
                                   key={asset.id}
+                                  style={thumbnailAnimationStyle}
+                                  data-asset-id={asset.id}
+                                  data-capture-date={asset.capture_date?.slice(0, 10) || 'Unknown'}
                                   onDoubleClick={() => openMedia(asset)}
                                   onClick={() => openMedia(asset)}
                                   title={`${asset.file_name} · ${dateLabel(asset)}`}

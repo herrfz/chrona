@@ -8,7 +8,7 @@ Built with Tauri 2, Rust, React, TypeScript, SQLite, and TanStack Virtual.
 
 - Browse photos and videos in All Photos, Months, and Years views.
 - Gallery assets are ordered oldest first by default, with unknown dates shown last.
-- Virtualized, responsive gallery with adjustable thumbnail size.
+- Virtualized, responsive gallery with adjustable thumbnail size and remembered size, scroll position, and window size between launches.
 - Full-resolution image viewing, zoom and pan, keyboard navigation, and native video playback.
 - Live Photo pairing with hover/click playback.
 - Capture-date metadata from EXIF, video metadata, filenames, and filesystem timestamps.
@@ -188,7 +188,7 @@ flowchart TD
 
 - The React frontend provides the gallery, media viewer, settings, and import workflow.
 - Tauri commands bridge frontend actions to Rust services.
-- The Rust library scanner discovers and reconciles media under configured source folders.
+- The Rust library scanner discovers and reconciles media under configured source folders, processes changed files with a bounded worker pool, and commits indexed results in SQLite batches.
 - The importer plans and copies files into configured destinations.
 - SQLite stores source, destination, asset, Live Photo, and import metadata.
 - Thumbnail files are cached separately from the SQLite index in the app-data directory.
