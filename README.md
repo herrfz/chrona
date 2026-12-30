@@ -7,6 +7,7 @@ Built with Tauri 2, Rust, React, TypeScript, SQLite, and TanStack Virtual.
 ## Features
 
 - Browse photos and videos in All Photos, Months, and Years views.
+- Gallery assets are ordered oldest first by default, with unknown dates shown last.
 - Virtualized, responsive gallery with adjustable thumbnail size.
 - Full-resolution image viewing, zoom and pan, keyboard navigation, and native video playback.
 - Live Photo pairing with hover/click playback.

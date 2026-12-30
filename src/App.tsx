@@ -142,7 +142,13 @@ function App() {
   const [zoomMode, setZoomMode] = useState<'fit' | 'actual'>('fit')
   const [metadataOpen, setMetadataOpen] = useState(false)
   const [pan, setPan] = useState({ x: 0, y: 0 })
-  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
+  const panRef = useRef({ x: 0, y: 0 })
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null)
+  const panFrameRef = useRef<number | null>(null)
+  const viewerStageRef = useRef<HTMLDivElement>(null)
+  const viewerImageRef = useRef<HTMLImageElement>(null)
+  const [viewerNaturalSize, setViewerNaturalSize] = useState({ width: 0, height: 0 })
+  const [viewerFitSize, setViewerFitSize] = useState({ width: 0, height: 0 })
   const [livePlayingId, setLivePlayingId] = useState<number | null>(null)
   const [livePinned, setLivePinned] = useState(false)
   const [destinations, setDestinations] = useState<ImportDestination[]>([])
@@ -404,6 +410,42 @@ function App() {
   const cachedPreviewUrl = (asset: Asset) =>
     asset.thumbnail_cache_ref ? convertFileSrc(asset.thumbnail_cache_ref) : null
 
+  const measureViewerImage = useCallback((image: HTMLImageElement | null) => {
+    if (!image) return
+    const naturalWidth = image.naturalWidth
+    const naturalHeight = image.naturalHeight
+    if (naturalWidth <= 0 || naturalHeight <= 0) return
+    setViewerNaturalSize({ width: naturalWidth, height: naturalHeight })
+
+    const stage = viewerStageRef.current
+    if (!stage) return
+    const stageWidth = stage.clientWidth
+    const stageHeight = stage.clientHeight
+    if (stageWidth <= 0 || stageHeight <= 0) return
+    const scale = Math.min(stageWidth / naturalWidth, stageHeight / naturalHeight)
+    setViewerFitSize({
+      width: Math.floor(naturalWidth * scale),
+      height: Math.floor(naturalHeight * scale),
+    })
+  }, [])
+
+  useEffect(() => {
+    setViewerNaturalSize({ width: 0, height: 0 })
+    setViewerFitSize({ width: 0, height: 0 })
+  }, [selected?.id])
+
+  useEffect(() => {
+    measureViewerImage(viewerImageRef.current)
+  }, [zoomMode, measureViewerImage])
+
+  useEffect(() => {
+    const stage = viewerStageRef.current
+    if (!stage) return
+    const observer = new ResizeObserver(() => measureViewerImage(viewerImageRef.current))
+    observer.observe(stage)
+    return () => observer.disconnect()
+  }, [selected?.id, measureViewerImage])
+
   const previewUrl = (asset: Asset) => {
     const cachedPreview = cachedPreviewUrl(asset)
     if (cachedPreview) return cachedPreview
@@ -539,7 +581,13 @@ function App() {
   const rowHeight = (row: (typeof virtualRows)[number]) => {
     if (row.kind === 'year') return 226
     const gridRows = Math.max(1, Math.ceil(row.items.length / columnCount))
-    return 42 + gridRows * (thumbnailSize + 3)
+    const availableWidth = Math.max(0, galleryWidth - 16)
+    const tileSize = columnCount > 0
+      ? (availableWidth - (columnCount - 1) * 3) / columnCount
+      : thumbnailSize
+    const headerHeight = viewMode === 'Months' ? 52 : 0
+    const gridHeight = gridRows * tileSize + Math.max(0, gridRows - 1) * 3
+    return headerHeight + gridHeight + 18
   }
 
   const rowVirtualizer = useVirtualizer({
@@ -548,6 +596,10 @@ function App() {
     estimateSize: (index) => rowHeight(virtualRows[index]),
     overscan: 3,
   })
+
+  useEffect(() => {
+    rowVirtualizer.measure()
+  }, [thumbnailSize, galleryWidth, viewMode, virtualRows, rowVirtualizer])
 
   useEffect(() => {
     const element = galleryRef.current
@@ -570,13 +622,21 @@ function App() {
     if (!element) return
     const handleScroll = () => {
       galleryScrollTop.current = element.scrollTop
+      if (viewMode === 'All') {
+        const threshold = element.scrollTop + 60
+        const items = rowVirtualizer.getVirtualItems()
+        const current = items.find((item) => item.start <= threshold && item.end > threshold)
+          ?? items.find((item) => item.end > threshold)
+        if (current) setVisibleDate(virtualRows[current.index]?.label || '')
+      }
       if (element.scrollHeight - element.scrollTop - element.clientHeight < 600) {
         void loadMore()
       }
     }
     element.addEventListener('scroll', handleScroll, { passive: true })
+    handleScroll()
     return () => element.removeEventListener('scroll', handleScroll)
-  }, [assets.length, assetTotal, loadMore])
+  }, [assets.length, assetTotal, loadMore, rowVirtualizer, virtualRows, viewMode])
 
   const navigateMedia = useCallback((direction: number) => {
     if (!selected) return
@@ -585,7 +645,8 @@ function App() {
     if (next) {
       setSelected(next)
       setZoom(1)
-      setPan({ x: 0, y: 0 })
+      panRef.current = { x: 0, y: 0 }
+      setPan(panRef.current)
     }
   }, [assets, selected])
 
@@ -594,7 +655,8 @@ function App() {
     setSelected(asset)
     setZoom(1)
     setZoomMode('fit')
-    setPan({ x: 0, y: 0 })
+    panRef.current = { x: 0, y: 0 }
+    setPan(panRef.current)
   }
 
   const closeMedia = useCallback(() => {
@@ -768,6 +830,8 @@ function App() {
                     const row = virtualRows[virtualRow.index]
                     return (
                       <section
+                        ref={rowVirtualizer.measureElement}
+                        data-index={virtualRow.index}
                         className={row.kind === 'year' ? 'year-row' : 'gallery-section'}
                         key={row.key}
                         style={{
@@ -1132,7 +1196,8 @@ function App() {
                         setZoomMode('fit')
                         setZoom(1)
                       }
-                      setPan({ x: 0, y: 0 })
+                      panRef.current = { x: 0, y: 0 }
+                      setPan(panRef.current)
                     }}
                   >
                     <ZoomIn size={17} />
@@ -1188,22 +1253,52 @@ function App() {
               <video src={mediaUrl(selected)} controls autoPlay muted />
             ) : (
               <div
-                className={`viewer-image-stage ${zoomMode} ${zoom > 1 ? 'can-pan' : ''}`}
+                ref={viewerStageRef}
+                className={`viewer-image-stage ${zoomMode} ${zoom > 1 || zoomMode === 'actual' ? 'can-pan' : ''}`}
                 onWheel={(event) => {
                   event.preventDefault()
-                  setZoom((value) => Math.min(6, Math.max(0.5, value + (event.deltaY < 0 ? 0.25 : -0.25))))
+                  setZoom((value) => {
+                    const next = Math.min(6, Math.max(0.5, value + (event.deltaY < 0 ? 0.25 : -0.25)))
+                    if (zoomMode === 'fit' && next <= 1) {
+                      panRef.current = { x: 0, y: 0 }
+                      setPan(panRef.current)
+                    }
+                    return next
+                  })
                 }}
                 onPointerDown={(event) => {
-                  if (zoom <= 1) return
-                  setDragStart({ x: event.clientX - pan.x, y: event.clientY - pan.y })
+                  if (zoom <= 1 && zoomMode !== 'actual') return
+                  dragStartRef.current = {
+                    x: event.clientX - panRef.current.x,
+                    y: event.clientY - panRef.current.y,
+                  }
+                  event.currentTarget.classList.add('is-dragging')
                   event.currentTarget.setPointerCapture(event.pointerId)
                 }}
                 onPointerMove={(event) => {
-                  if (!dragStart) return
-                  setPan({ x: event.clientX - dragStart.x, y: event.clientY - dragStart.y })
+                  if (!dragStartRef.current) return
+                  const next = {
+                    x: event.clientX - dragStartRef.current.x,
+                    y: event.clientY - dragStartRef.current.y,
+                  }
+                  panRef.current = next
+                  if (panFrameRef.current !== null) return
+                  panFrameRef.current = window.requestAnimationFrame(() => {
+                    panFrameRef.current = null
+                    setPan(panRef.current)
+                  })
                 }}
-                onPointerUp={() => setDragStart(null)}
-                onPointerCancel={() => setDragStart(null)}
+                onPointerUp={(event) => {
+                  dragStartRef.current = null
+                  event.currentTarget.classList.remove('is-dragging')
+                  if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                    event.currentTarget.releasePointerCapture(event.pointerId)
+                  }
+                }}
+                onPointerCancel={(event) => {
+                  dragStartRef.current = null
+                  event.currentTarget.classList.remove('is-dragging')
+                }}
               >
                 {selected.live_video_relative && livePlayingId === selected.id && canReadOriginal(selected) ? (
                   <video
@@ -1225,9 +1320,26 @@ function App() {
                   <div className="offline-preview">
                     {cachedPreviewUrl(selected) && (
                       <img
+                        ref={viewerImageRef}
                         src={cachedPreviewUrl(selected) ?? ''}
                         alt={selected.file_name}
-                        style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                        draggable={false}
+                        onLoad={(event) => measureViewerImage(event.currentTarget)}
+                        style={
+                          zoomMode === 'fit'
+                            ? {
+                                width: viewerFitSize.width > 0 ? `${viewerFitSize.width}px` : '100%',
+                                height: viewerFitSize.height > 0 ? `${viewerFitSize.height}px` : '100%',
+                                objectFit: 'contain',
+                                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                              }
+                            : {
+                                width: viewerNaturalSize.width > 0 ? `${viewerNaturalSize.width}px` : 'auto',
+                                height: viewerNaturalSize.height > 0 ? `${viewerNaturalSize.height}px` : 'auto',
+                                objectFit: 'contain',
+                                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                              }
+                        }
                       />
                     )}
                     {!cachedPreviewUrl(selected) && (
@@ -1237,9 +1349,26 @@ function App() {
                   </div>
                 ) : (
                   <img
+                    ref={viewerImageRef}
                     src={mediaUrl(selected)}
                     alt={selected.file_name}
-                    style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                    draggable={false}
+                    onLoad={(event) => measureViewerImage(event.currentTarget)}
+                    style={
+                      zoomMode === 'fit'
+                        ? {
+                            width: viewerFitSize.width > 0 ? `${viewerFitSize.width}px` : '100%',
+                            height: viewerFitSize.height > 0 ? `${viewerFitSize.height}px` : '100%',
+                            objectFit: 'contain',
+                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                          }
+                        : {
+                            width: viewerNaturalSize.width > 0 ? `${viewerNaturalSize.width}px` : 'auto',
+                            height: viewerNaturalSize.height > 0 ? `${viewerNaturalSize.height}px` : 'auto',
+                            objectFit: 'contain',
+                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                          }
+                    }
                   />
                 )}
               </div>

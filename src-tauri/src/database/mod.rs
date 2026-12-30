@@ -58,9 +58,10 @@ impl Database {
         Self::migrate_source_columns(&conn)?;
         Self::migrate_asset_columns(&conn)?;
         Self::migrate_destination_columns(&conn)?;
+        conn.execute("DROP INDEX IF EXISTS idx_assets_visible_order", [])?;
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_assets_visible_order
-             ON assets(COALESCE(capture_date, '0000') DESC, file_name, id)
+            "CREATE INDEX idx_assets_visible_order
+             ON assets(COALESCE(capture_date, '9999') ASC, file_name, id)
              WHERE live_photo_hidden = 0",
             [],
         )?;
@@ -527,7 +528,7 @@ impl Database {
                       live_video_relative, live_photo_hidden, availability
                FROM assets
                WHERE live_photo_hidden = 0
-               ORDER BY COALESCE(capture_date, '0000') DESC, file_name, id
+               ORDER BY COALESCE(capture_date, '9999') ASC, file_name, id
                LIMIT ?1 OFFSET ?2"#,
         )?;
         let rows = stmt.query_map(params![limit, offset], asset_from_row)?;
@@ -643,6 +644,59 @@ mod tests {
     }
 
     #[test]
+    fn lists_assets_oldest_first_and_places_unknown_dates_last() {
+        let db = temp_database();
+        let source_id = db.add_source("Photos", "/tmp/photos", None).unwrap();
+        db.upsert_asset(
+            source_id,
+            "new.jpg",
+            "new.jpg",
+            "jpg",
+            "image",
+            100,
+            100,
+            Some("2026-01-01 12:00:00"),
+            Some("exif"),
+            None,
+            None,
+        )
+        .unwrap();
+        db.upsert_asset(
+            source_id,
+            "old.jpg",
+            "old.jpg",
+            "jpg",
+            "image",
+            100,
+            100,
+            Some("2020-01-01 12:00:00"),
+            Some("exif"),
+            None,
+            None,
+        )
+        .unwrap();
+        db.upsert_asset(
+            source_id,
+            "unknown.jpg",
+            "unknown.jpg",
+            "jpg",
+            "image",
+            100,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let assets = db.list_assets(100, 0).unwrap();
+        assert_eq!(assets[0].file_name, "old.jpg");
+        assert_eq!(assets[1].file_name, "new.jpg");
+        assert_eq!(assets[2].file_name, "unknown.jpg");
+    }
+
+    #[test]
     fn looks_up_one_asset_and_uses_the_visible_order_index() {
         let db = temp_database();
         let source_id = db.add_source("Photos", "/tmp/photos", None).unwrap();
@@ -669,7 +723,7 @@ mod tests {
             .prepare(
                 "EXPLAIN QUERY PLAN
                  SELECT id FROM assets WHERE live_photo_hidden = 0
-                 ORDER BY COALESCE(capture_date, '0000') DESC, file_name, id
+                 ORDER BY COALESCE(capture_date, '9999') ASC, file_name, id
                  LIMIT 500 OFFSET 0",
             )
             .unwrap();

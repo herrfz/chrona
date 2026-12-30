@@ -248,7 +248,7 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
   font-size: 12px;
   color: rgba(255,255,255,.86);
 }
-.gallery-section { margin-bottom: 18px; }
+.gallery-section { padding-bottom: 18px; }
 .gallery-section h2 { margin: 18px 10px 10px; font-size: 18px; color: #313137; }
 .gallery-grid {
   display: grid;
@@ -566,16 +566,29 @@ main { min-width: 0; height: 100vh; position: relative; background: #fbfbfc; }
 .viewer-media video { max-width: 100%; max-height: 100%; object-fit: contain; box-shadow: 0 12px 40px rgba(0,0,0,.28); }
 .viewer-image-stage { width: 100%; height: 100%; display: grid; place-items: center; overflow: hidden; }
 .viewer-image-stage img {
+  display: block;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   box-shadow: 0 12px 40px rgba(0,0,0,.28);
   transform-origin: center;
-  transition: transform .08s linear;
   user-select: none;
   -webkit-user-drag: none;
 }
-.viewer-image-stage.actual img { max-width: none; max-height: none; }
+.viewer-image-stage.fit img {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+}
+.viewer-image-stage.actual img {
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+}
 .viewer-image-stage.can-pan { cursor: grab; }
 .viewer-image-stage.can-pan:active { cursor: grabbing; }
 .offline-preview { position: relative; display: grid; place-items: center; max-width: 100%; max-height: 100%; }
